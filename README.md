@@ -16,7 +16,7 @@
 
 Read, search and organize saved **ChatGPT, ChatGPT Work and Codex** conversations in a familiar local interface. Explore branches, documents, images and media; keep your place; organize your archive; and back it up without sending your chats to a hosted reader.
 
-**Latest update — v1.1.40:** The conversation scrubber now uses **19 straight, hairline dashes with no dark capsule, track or border**. A gentle white highlight follows mouse-wheel scrolling, and hovering lets you preview and jump to messages anywhere in the thread. Consecutive commentary remains grouped with nonrepeating model badges. [Read the v1.1.40 changes](release-notes/v1.1.40.md) · [Interface gallery](docs/SHOWCASE.md).
+**[New in v1.2.0](release-notes/v1.2.0.md)** · Open your recent chats, pins and bookmarks in the Library. Paste a saved ChatGPT link into search, use Back and Forward in the reader and load a refreshed copy when you’re ready. Typo-tolerant message search reuses repeated comparisons. The first scan checks older file records. Later scans reuse unchanged conversations and export indexes.
 
 The Windows download includes **Python and offline rendering assets**. Standard reading needs no installer, subscription, API key, CDN or package setup. Optional online features remain under your control.
 
@@ -45,7 +45,7 @@ The Windows download includes **Python and offline rendering assets**. Standard 
 
 1. **Download** the latest Windows ZIP and extract the complete folder to a writable location.
 2. **Launch** `START-VIEWER.bat`. Python is included; there is no required Python installation.
-3. **Choose an export folder.** For ChatGPT Exporter, select its complete backup root, including `json`, `markdown`, indexes and `attachments`.
+3. **Load your archive.** Use **Import export ZIP** on the Library to import a saved ZIP with your current preferences. To keep a folder available for rescans, select a suggestion or browse to the folder containing `conversations.json`. For ChatGPT Exporter, choose the complete backup root, including `json`, `markdown`, indexes and `attachments`. Check the selected path, then press **Scan & index**.
 4. **Read and search.** Pick a chat, explore its saved branches, open attachments and organize the sidebar.
 
 Keep `.viewer-data` when updating in place. Shared preferences live separately under `%LOCALAPPDATA%\OfflineChatViewer`; keep the old application folder or updater rollback copy until the update works.
@@ -76,6 +76,9 @@ Keep `.viewer-data` when updating in place. Shared preferences live separately u
 *Search across the archive, review snippets, and jump straight to the matching message.*
 
 - Fast local text search across saved chats, with phrase and title matching, result sorting and filters.
+- Paste a conversation ID or a saved chatgpt.com or chat.openai.com conversation link in title search. Normal clicks on recognized links in messages open the saved chat. Ctrl+click keeps the browser’s normal link behavior.
+- Choose **Load update** to refresh an open conversation after a scan. Use **Export folders** to see additions, changes, missing sources and scan errors.
+- Enable **Check for changes when I return to this tab** in Settings to check the selected folder after at least 30 seconds away, at most once per minute. This is independent of the recurring schedule. Pausing discovery disables both checks until you resume.
 - Find within a conversation and navigate matching messages.
 - Find inside supported documents, including repeated next/previous traversal, a match counter, case sensitivity, whole words, regex and highlight-all controls.
 - Keep document find controls open until you close them, close the viewer or change threads.

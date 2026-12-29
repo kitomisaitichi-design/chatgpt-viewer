@@ -33,6 +33,12 @@ class FastTitles(unittest.TestCase):
         self.assertEqual(self.archive.search('anything','title',cids=set())['results'],[])
         self.archive.organize('alias',dict(alias='Renamed again'))
         self.assertEqual(self.archive.search('renamed again','title')['results'][0]['cid'],'alias')
+    def test_saved_links_and_ids_stay_in_scope(self):
+        for q in ('exact','https://chatgpt.com/c/exact?model=auto','https://chat.openai.com/g/custom/c/exact#turn'):
+            self.assertEqual(self.archive.search(q,'title')['results'][0]['cid'],'exact')
+            self.assertEqual(self.archive.search(q,'title',cids={'alias'})['results'],[])
+        self.assertFalse(self.archive.search('https://chatgpt.com/c/hidden','title')['results'])
+        self.assertFalse(self.archive.search('https://example.com/c/exact','title')['results'])
     def test_empty_and_removed_results(self):
         self.assertEqual(self.archive.search('','title')['results'],[])
         self.assertEqual(self.archive.search('not a matching title','title')['results'],[])

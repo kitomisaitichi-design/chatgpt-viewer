@@ -2,7 +2,7 @@
 window.SidebarDensity=(()=>{
  let panel=null,scaleInput=null,scaleValue=null,scaleButton=null,moreButton=null,view=null;
  const clamp=value=>Math.max(70,Math.min(115,Math.round((Number(value)||85)/5)*5));
- const auto=()=>innerHeight<=720?70:innerHeight<=900?75:innerHeight<=1100?85:90;
+ const auto=()=>innerHeight<620?85:innerHeight<800?95:100;
  function apply(value){
   const automatic=value==='auto'||value===undefined||value===null;
   const size=automatic?auto():clamp(value);
@@ -57,7 +57,7 @@ window.SidebarDensity=(()=>{
   moreButton.setAttribute('aria-expanded','false');moreButton.setAttribute('aria-controls','sidebar-utility-panel');
   dock.append(scaleButton,iconify(settings,'palette','Settings & appearance'),moreButton);
   dock.addEventListener('click',e=>{if(!panel.hidden&&e.target.closest('#bookmarks-open,#trash-open,#settings-open'))toggle(view);});
-  bottom.replaceChildren(panel,dock);
+  bottom.replaceChildren(panel,document.getElementById('library-scan'),dock);
   document.addEventListener('pointerdown',e=>{
    if(!panel.hidden&&!bottom.contains(e.target))toggle(view);
   });

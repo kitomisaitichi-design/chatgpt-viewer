@@ -2,13 +2,14 @@
 window.ExportInterop=(()=>{
  let inspection=null,checkId=0,files=[],fileCid='',previewId=0;
  const size=bytes=>{bytes=Number(bytes)||0;return bytes>=1024**2?(bytes/1024**2).toFixed(1)+' MB':(bytes/1024).toFixed(1)+' KB';};
- async function inspect(){
+ async function inspect(refresh=false){
+  window.Library?.markSource();
   const path=$('folder-path').value.trim(),id=++checkId,box=$('export-inspection');inspection=null;box.hidden=!path;if(!path)return;
   $('export-inspection-title').textContent='Checking export folder…';$('export-inspection-detail').textContent='';$('use-export-root').hidden=true;
-  try{const data=await api('/api/export-inspect?'+new URLSearchParams({path}));if(id!==checkId)return;inspection=data;$('export-inspection-title').textContent=data.format+(data.exporter_version?' · '+data.exporter_version:'');
-   $('export-inspection-detail').textContent=data.has_index?[data.available+' saved conversations of '+data.expected,data.missing?data.missing+' still missing':'',data.pending_attachments?data.pending_attachments+' awaiting attachments':'',...data.warnings].filter(Boolean).join(' · '):[data.has_json?'JSON detected':'',data.has_markdown?'Markdown detected':'','Choose Scan & index to load messages and saved files.'].filter(Boolean).join(' · ');
+  try{const data=await api('/api/export-inspect?'+new URLSearchParams({path,refresh:refresh===true?'1':'0'}));if(id!==checkId||$('folder-path').value.trim()!==path)return;inspection=data;$('export-inspection-title').textContent=data.format+(data.exporter_version?' · '+data.exporter_version:'');
+   $('export-inspection-detail').textContent=data.has_index?[data.available+' saved conversations of '+data.expected,data.missing?data.missing+' still missing':'',data.pending_attachments?data.pending_attachments+' awaiting attachments':'',...data.warnings].filter(Boolean).join(' · '):[data.has_json?'JSON detected':'',data.has_markdown?'Markdown detected':'','Choose '+$('rescan').textContent+' to load messages and saved files.'].filter(Boolean).join(' · ');
    $('use-export-root').hidden=data.root===path;$('use-export-root').title=data.root;
-  }catch(error){if(id===checkId){$('export-inspection-title').textContent='Folder needs attention';$('export-inspection-detail').textContent=error.message;}}
+  }catch(error){if(id===checkId&&$('folder-path').value.trim()===path){$('export-inspection-title').textContent='Folder needs attention';$('export-inspection-detail').textContent=error.message;}}
  }
  function getPreviewPane(file){$('saved-files-dialog').close();ThreadAttachments.open(fileCid,file.id||file.relative,null,S.leaf);}
  function assetURL(file){return '/api/asset?'+new URLSearchParams({id:fileCid,path:file.relative});}
@@ -23,9 +24,10 @@ window.ExportInterop=(()=>{
   const pre=el('pre','','Loading preview…');box.append(pre);
   try{const result=await api('/api/file-preview?'+new URLSearchParams({id:fileCid,path:file.relative}));if(id!==previewId)return;pre.textContent=result.text;if(result.truncated)box.append(el('p','muted','First 32 KB shown. Download for the complete file.'));}catch(error){if(id===previewId)pre.textContent=error.message;}
  }
- $('check-export').onclick=safeRun(inspect);$('folder-path').addEventListener('change',()=>safeRun(inspect)());
+ $('check-export').onclick=safeRun(()=>inspect(true));
+ $('folder-path').addEventListener('input',()=>{checkId++;inspection=null;$('export-inspection').hidden=true;});
+ $('folder-path').addEventListener('change',()=>safeRun(inspect)());
  $('use-export-root').onclick=safeRun(async()=>{if(!inspection)return;$('folder-path').value=inspection.root;$('scan-up').value='0';await inspect();});
- $('welcome-import').onclick=()=>{$('backup-open').click();$('backup-import-zip').scrollIntoView({block:'nearest'});};
  const openFiles=safeRun(async()=>{if(!S.selected){toast('Open a conversation to see its saved files.');return;}fileCid=S.selected.id;previewId++;files=[];$('saved-files-query').value='';$('saved-file-preview').hidden=true;$('saved-files-title').textContent='Files · '+displayTitle(S.selected);$('saved-files-list').replaceChildren(el('p','muted','Loading saved files…'));modal('saved-files-dialog');const result=await api('/api/saved-files?'+new URLSearchParams({id:fileCid}));files=result.files;$('saved-files-summary').textContent=files.filter(f=>f.available).length+' saved · '+files.filter(f=>!f.available).length+' unavailable';renderFiles();});
  $('saved-files-library').onclick=()=>{$('saved-files-dialog').close();ArchiveFiles.open(fileCid);};
  $('saved-files-query').oninput=renderFiles;$('saved-files-dialog').addEventListener('close',()=>{previewId++;$('saved-file-preview').replaceChildren();});

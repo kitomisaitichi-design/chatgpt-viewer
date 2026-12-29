@@ -3,6 +3,8 @@ import json, os, re, sqlite3, threading, time, urllib.parse
 from contextlib import closing
 from pathlib import Path
 
+from discovery import is_junction
+
 def homes():
     candidates=[configured_home()]
     if os.environ.get('CODEX_HOME'):candidates.append(Path.home()/'.codex')
@@ -17,8 +19,8 @@ def session_header(path):
         # The producer's first record identifies the format. Never infer it from a filename.
         line=stream.readline(1024*1024)
     record=json.loads(line)
-    value=record.get('payload') or {}
-    if record.get('type')!='session_meta' or not value.get('id'):
+    value=record.get('payload') if isinstance(record,dict) else None
+    if not isinstance(value,dict) or record.get('type')!='session_meta' or not value.get('id'):
         raise ValueError('Not a native Codex session')
     if not (str(value.get('originator','')).startswith('codex') or value.get('cli_version')):
         raise ValueError('Session has no Codex producer metadata')
@@ -75,49 +77,55 @@ class NativeCodex:
             return self.status_unlocked()
     def status_unlocked(self):return dict(self.state)
     def discover(self):
-        a=self.archive
         try:
-            excluded_value=a.settings().get('nativeCodexExcludedSessions',[])
-            excluded={str(cid) for cid in excluded_value} if isinstance(excluded_value,list) else set()
-            for home in homes():
-                titles={}
-                for dbpath in sorted(home.glob('state_*.sqlite'),reverse=True)[:1]:
-                    with closing(sqlite3.connect('file:'+dbpath.as_posix()+'?mode=ro',uri=True,timeout=1)) as db:
-                        columns={r[1] for r in db.execute('PRAGMA table_info(threads)')}
-                        if {'id','title','rollout_path'}<=columns:
-                            titles={r[0]:(r[1],r[2]) for r in db.execute('SELECT id,title,rollout_path FROM threads')}
-                for name in ('sessions','archived_sessions'):
-                    root=home/name
-                    if not root.is_dir():continue
-                    for base,dirs,files in os.walk(root,followlinks=False):
-                        dirs[:]=[d for d in dirs if not (Path(base)/d).is_symlink()]
-                        for filename in files:
-                            if a.cache_stop.is_set():return
-                            path=Path(base)/filename
-                            if path.suffix!='.jsonl' or path.is_symlink():continue
-                            try:
-                                metadata=session_header(path);cid=str(metadata['id'])
-                                if cid in excluded:continue
-                                title=titles.get(cid)
-                                # A state row must point at this exact session before its title is trusted.
-                                if title and Path(title[1]).resolve()==path.resolve():metadata['title']=title[0]
-                                entry=dict(id=cid,title=metadata.get('title') or path.stem,url='',json=str(path.relative_to(root)),chat_kind='codex',create_time=metadata.get('timestamp'),update_time=path.stat().st_mtime)
-                                entry.update(conversation_metadata(metadata))
-                                with self.session_lock:
-                                    with a.lock:
-                                        current=a.settings().get('nativeCodexExcludedSessions',[])
-                                        if isinstance(current,list) and cid in {str(value) for value in current}:continue
-                                        a.register_manifest(entry,root/'native-codex-index.json',root)
-                                    a.publish_sources([a.live_sources[cid]] if cid in a.live_sources else [])
-                                with self.lock:self.state['found']+=1
-                            except (ValueError,OSError) as error:
-                                with self.lock:
-                                    if len(self.state['errors'])<8:self.state['errors'].append(filename+': '+str(error))
-                        time.sleep(.002)
+            with self.archive.scan_connection():self._discover()
         except Exception as error:
             with self.lock:self.state['errors'].append(str(error))
         finally:
             with self.lock:self.state['running']=False
+    def _discover(self):
+        a=self.archive
+        excluded_value=a.settings().get('nativeCodexExcludedSessions',[])
+        excluded={str(cid) for cid in excluded_value} if isinstance(excluded_value,list) else set()
+        for home in homes():
+            titles={}
+            for dbpath in sorted(home.glob('state_*.sqlite'),reverse=True)[:1]:
+                try:
+                    with closing(sqlite3.connect(dbpath.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                        columns={r[1] for r in db.execute('PRAGMA table_info(threads)')}
+                        if {'id','title','rollout_path'}<=columns:
+                            titles={r[0]:(r[1],r[2]) for r in db.execute('SELECT id,title,rollout_path FROM threads') if r[2]}
+                except (OSError,sqlite3.Error) as error:
+                    with self.lock:self.state['errors'].append('Using session headers. Title index unavailable: '+str(error))
+            for name in ('sessions','archived_sessions'):
+                root=home/name
+                if not root.is_dir():continue
+                for base,dirs,files in os.walk(root,followlinks=False):
+                    dirs[:]=[d for d in dirs if not (Path(base)/d).is_symlink() and not is_junction(Path(base)/d)]
+                    for filename in files:
+                        if a.cache_stop.is_set():return
+                        path=Path(base)/filename
+                        if path.suffix.lower()!='.jsonl' or path.is_symlink():continue
+                        try:
+                            metadata=session_header(path);cid=str(metadata['id'])
+                            if cid in excluded:continue
+                            title=titles.get(cid)
+                            # A state row must point at this exact session before its title is trusted.
+                            if title and Path(title[1]).resolve()==path.resolve():metadata['title']=title[0]
+                            entry=dict(id=cid,title=metadata.get('title') or path.stem,url='',json=str(path.relative_to(root)),chat_kind='codex',create_time=metadata.get('timestamp'),update_time=path.stat().st_mtime)
+                            entry.update(conversation_metadata(metadata))
+                            with self.session_lock:
+                                with a.lock:
+                                    current=a.settings().get('nativeCodexExcludedSessions',[])
+                                    if isinstance(current,list) and cid in {str(value) for value in current}:continue
+                                    a.register_manifest(entry,root/'native-codex-index.json',root)
+                                a.publish_sources([a.live_sources[cid]] if cid in a.live_sources else [])
+                            with self.lock:self.state['found']+=1
+                        except (ValueError,OSError) as error:
+                            with self.lock:
+                                if len(self.state['errors'])<8:self.state['errors'].append(filename+': '+str(error))
+                    time.sleep(.002)
+        if a.ui_cache is not None:a.refresh_native_coverage()
 
     def close(self):
         self.deletion_queue.close()

@@ -1,20 +1,30 @@
-OFFLINE CHAT VIEWER v1.1.33
+OFFLINE CHAT VIEWER v1.2.0
 
 1. Right-click the downloaded ZIP > Properties > Unblock > Apply, if shown.
    Then extract this ENTIRE ZIP into a normal folder near your saved chat exports.
 2. Double-click START-VIEWER.bat (Windows x64).
 3. Keep the console window open. Your default browser opens the reader.
 4. A fresh installation shows a clean welcome screen, with no sample chats.
-5. Open export folder > Browse > choose your export folder > Scan & index.
+5. In the Library, choose Import export ZIP to load a single export, or open
+   Export folders > Browse > choose your export folder > Scan & index.
+   To restore settings from a Viewer backup, open Backups & sync and check
+   Also restore pins, categories and appearance before importing the ZIP.
    Quick suggestions inspect common export folders without scanning your whole PC.
    Your previous source and paused/resume choice are retained when updating.
 
 The selected chat has priority. Other chats are not loaded simultaneously.
 Sidebar rows are reused and updates are batched; recent chats stay warm.
-Startup downloads only five titles, prioritizing the remembered or linked chat.
-Remaining titles download in small batches independently of the active reader.
+Startup loads the first five local titles, prioritizing a linked or remembered chat.
+Other titles load in small batches while you read.
 Larger responses are compressed. A timed-out batch retries with five titles.
 Export folders reports available/indexed/expected counts and missing-file notes.
+
+The Library shows Recent, Pinned and Bookmarks. Paste a saved ChatGPT link
+in title search or use a conversation ID. Back and Forward follow your reading
+history. When the open chat changes, select Load update when you are ready.
+Settings offers a check after 30 seconds away from this tab, at most once a
+minute. It starts off. Pausing discovery stops both automatic checks.
+The first scan of an older library may take longer to update its file records.
 
 Click chats to read. The latest five messages arrive first, then history fills
 to your page-size setting in small batches. Long messages load in fragments.
@@ -46,7 +56,7 @@ Full instructions: README.md. UI preview: docs/preview.png.
 
 UPDATING: Close the old console, replace the app folder contents, keep .viewer-data,
 and reopen START-VIEWER.bat. Browse to your exports to scan only that folder.
-Pause discovery and Stop current scan preserve already indexed chats.
+Pause discovery in Export folders keeps indexed chats available until you resume.
 
 IF LOADING STALLS: Leave the viewer open, run CHECK-VIEWER.bat, and attach the
 VIEWER-DIAGNOSTICS.json file it creates here. It excludes chat text and tokens.
@@ -64,8 +74,8 @@ See GOOGLE-DRIVE-SETUP.md. Private backups are separate from this package.
 The sidebar now separates type filtering and ordering within groups clearly.
 Sidebar updates keep existing rows and your visible position. During a drag,
 refresh waits; saved placements survive incoming indexing updates.
-Recurring rescans are switched off once on this update. Opt in from Settings
-and choose the interval slider: 5/15/30 minutes, 1/3/6/12/24 hours, or 3 days.
+Choose recurring rescans in Settings and set the interval to 5, 15 or 30 minutes,
+1, 3, 6, 12 or 24 hours, or 3 days.
 Or use Resume / rescan. Readable text stays open with no code colouring/gutter.
 Actual code stays folded. Chart hover cards and bar highlighting are clearer.
 

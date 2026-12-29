@@ -4,6 +4,7 @@ from pathlib import Path,PurePosixPath
 from contextlib import contextmanager
 from drive_backup import Drive,read_private,save_private
 from discovery import scan_boundary
+from scan_cache import stamp
 from export_bundle import documents as discover_documents,asset_paths,counts,conversation_map,progress_files,linked_index,FORMATS,file_kind,select_files,save_state
 from atomic_files import atomic_bytes
 from folder_tools import drive_suggestion,open_folder
@@ -529,20 +530,20 @@ class BackupManager:
         if config['route']=='desktop' and config['sync_folder']:moved+=retire_extras(config['sync_folder'],modes)
         return dict(retired=sum(not p.startswith('deduplicated:') for p in moved),deduplicated=sum(p.startswith('deduplicated:') for p in moved),paths=moved)
     def import_zip(self,path,restore_settings=False):
-        if self.worker and self.worker.is_alive():raise ValueError('Wait for the current backup or import to finish.')
         path=Path(path).expanduser().resolve()
         if not path.is_file() or path.suffix.lower()!='.zip':raise ValueError('Choose a saved ZIP archive.')
-        self.cancel.clear();self.scheduled=False
         def run():
             try:
-                with job_lock(self.lock_path):
+                with job_lock(self.lock_path),self.archive.scan_connection():
+                    self.update(phase='Unpacking archive',done=0,total=0,force=True)
                     root=self.data/'imports'/uuid.uuid4().hex;(self.data/'imports').mkdir(exist_ok=True);extract_zip(path,root,self.update,self.check)
                     mappings={}
                     if (root/'backup-manifest.json').exists():
                         metadata=json.loads((root/'backup-manifest.json').read_text(encoding='utf-8'))
                         if metadata.get('schema')=='offline-chat-viewer/backup-v1':
                             for c in metadata.get('conversations',[]):mappings.setdefault(c.get('path'),[]).append(c)
-                    catalog={c['id']:c for c in self.archive.catalog()};indexed=skipped=0
+                    catalog={c['id']:c for c in self.archive.catalog()};indexed=skipped=excluded=incomplete=0
+                    removed=self.archive.removed_ids()
                     discovered=discover_documents(root,root,self.cancel,self.app)
                     for manifest in discovered:
                         if manifest.name in ('viewer-handoff.json','conversation-index.json','portable-state.json'):self.archive.register_exporter(manifest)
@@ -558,6 +559,7 @@ class BackupManager:
                     for index,p in enumerate(documents):
                         self.check();self.update(phase='Integrating conversations',done=index+1,total=len(documents),current=p.name)
                         for item in self.archive.read_items(p):
+                            self.check()
                             if p.suffix.lower()=='.jsonl':
                                 from native_codex import session_header,conversation_metadata
                                 native=session_header(p)
@@ -576,24 +578,42 @@ class BackupManager:
                                     from native_codex import conversation_metadata
                                     entry=dict(id=item['id'],chat_kind='codex',title=item['title'],**conversation_metadata(meta));entry['markdown' if p.suffix.lower()=='.md' else 'json']=p.name
                                     self.archive.register_manifest(entry,p.parent/'restored-codex-index.json',root)
+                            if item['id'] in removed:
+                                excluded+=1;continue
                             old=catalog.get(item['id']);new_count=len(item['messages'])
+                            if old and old.get('count') and not new_count:
+                                incomplete+=1;continue
                             upgrade=old and Path(old.get('path','')).suffix.lower()=='.md' and p.suffix.lower()=='.json'
                             if old and (old.get('updated',0)>(item.get('updated') or 0) or old.get('updated',0)==(item.get('updated') or 0) and old.get('count',0)>=new_count and not upgrade):
                                 if old.get('updated',0)==(item.get('updated') or 0):self.archive.enrich(item['id'],source_meta)
                                 skipped+=1;continue
-                            s=p.stat();self.archive.store(item,p,str(s.st_mtime_ns)+':'+str(s.st_size),root,source_meta);catalog[item['id']]=dict(item,count=new_count,path=str(p));indexed+=1
-                    if restore_settings and (root/'viewer-settings.json').exists():
+                            if self.archive.store(item,p,stamp(p.stat()),root,source_meta) is False:
+                                excluded+=1;continue
+                            catalog[item['id']]=dict(updated=item.get('updated') or 0,count=new_count,path=str(p));indexed+=1
+                    settings_included=bool(restore_settings and (root/'viewer-settings.json').exists())
+                    if settings_included:
                         values=json.loads((root/'viewer-settings.json').read_text(encoding='utf-8'))
                         if values.get('schema')!='offline-chat-viewer/v1':raise ValueError('The archive contains an unrecognized settings backup.')
                         allowed=('categories','groupOrder','groupSort','sort','group','type','kindOverrides','theme','accent','bg','side','text','fontSize','width','showProjects','showDates','sidebarWidth','sidebarDates','catalogFilters','readChats','rememberPosition','positions','lastChat','pageSize','autoRefresh','rescanIntervalMinutes','collapsed','closedGroups','sidebarLayout','hideSubagents')
                         self.archive.save_settings({k:v for k,v in values.get('settings',{}).items() if k in allowed});self.archive.organize_many(values.get('organization',[]))
                     if self.archive.ui_cache is not None:
-                        catalog=self.archive.catalog()
-                        with self.archive.ui_cache_lock:
-                            self.archive.ui_cache['chats'].update({c['id']:c for c in catalog});self.archive.ui_cache['coverage']=self.archive.coverage();self.archive.ui_cache['revision']+=1;self.archive.ui_delta_floor=self.archive.ui_cache['revision']
-                    state=self.state();state['last_import']=dict(at=time.time(),indexed=indexed,kept_newer=skipped);save_private(self.state_path,state);self.update(phase='Import complete',done=1,total=1,message=f'{indexed} new or newer conversations integrated; {skipped} existing newer copies kept.',force=True)
-            except Exception as e:self.update(phase='Import needs attention',error=str(e),force=True)
-        self.worker=threading.Thread(target=run,daemon=True);self.worker.start();return {'started':True}
+                        self.archive.publish_sources(self.archive.catalog(),self.archive.coverage())
+                    state=self.state()
+                    state['last_import']=dict(at=time.time(),indexed=indexed,kept_newer=skipped,excluded=excluded,incomplete=incomplete,restored_settings=settings_included)
+                    save_private(self.state_path,state)
+                    message=f'{indexed} added or updated · {skipped} existing copies kept'
+                    if excluded:message+=f' · {excluded} previously removed'
+                    if incomplete:message+=f' · {incomplete} empty replacements skipped'
+                    if not (indexed or skipped or excluded or incomplete):message='No supported conversations found in this ZIP.'
+                    self.update(phase='Import complete',done=1,total=1,message=message,force=True)
+            except Exception as e:
+                self.update(phase='Import needs attention',error=str(e),force=True)
+                if self.archive.ui_cache is not None and not self.stop.is_set():
+                    self.archive.publish_sources(self.archive.catalog(),self.archive.coverage())
+        with self.worker_guard:
+            if self.worker and self.worker.is_alive():raise ValueError('Wait for the current backup or import to finish.')
+            self.cancel.clear();self.scheduled=False
+            self.worker=threading.Thread(target=run,daemon=True);self.worker.start();return {'started':True}
     def due(self):
         config=self.config();state=self.state()
         return self.eligible({'scheduled':True}) and time.time()>=state.get('retry_backup_at',0) and time.time()-max(state.get('last_local',0),state.get('last_success',0))>=interval_seconds(config)

@@ -1,6 +1,7 @@
 """Quick local suggestions and native Windows folder controls. Never scans Drive files."""
 import ctypes,os,subprocess,time,uuid
 from pathlib import Path
+from discovery import is_junction
 
 _drive_cache=None
 def drive_suggestion(roots=None,refresh=False):
@@ -26,29 +27,46 @@ def drive_suggestion(roots=None,refresh=False):
     if system_roots:_drive_cache=(time.monotonic(),dict(result))
     return result
 
-def quick_setup(settings,app,refresh=False,downloads=None):
-    """Respect the loader; inspect only shallow export-folder markers for suggestions."""
+def export_suggestions(settings,app,downloads=None):
+    """Suggest local sources by markers only. Never open messages or scan a drive."""
     start=str(settings.get('scan_start') or '')
     selected=Path(start).expanduser() if start else None
-    candidates=[]
-    if selected and selected.is_dir():candidates.append(selected)
     home=Path(downloads) if downloads is not None else Path.home()/'Downloads'
-    bases=[Path(app).parent,home/'CHATGPT',home]
-    for base in bases:
-        if len(candidates)>=12:break
+    results={}
+    def inspect(path,chosen=False):
+        if not path or path in results:return
         try:
-            from itertools import islice
-            children=list(islice(base.iterdir(),80)) if base.is_dir() else []
+            if path.is_symlink() or is_junction(path) or not path.is_dir():return
+            markers=('conversation-index.json','viewer-handoff.json','portable-state.json','conversations.json')
+            present=[name for name in markers if (path/name).is_file()]
+            paired=(path/'markdown').is_dir() and (path/'json').is_dir()
+            if not (present or paired or chosen):return
+            kind='ChatGPT data export' if present==['conversations.json'] else 'Exporter folder' if present or paired else 'Selected folder'
+            results[path]=dict(path=str(path),kind=kind,selected=chosen,
+                               modified=max(((path/name).stat().st_mtime for name in present),default=path.stat().st_mtime))
+        except OSError:return
+    inspect(selected,True)
+    for base in dict.fromkeys([Path(app).parent,home/'CHATGPT',home]):
+        try:
+            if base.parent==base or base.is_symlink() or is_junction(base):continue
+            inspect(base)
+            with os.scandir(base) as children:
+                checked=0
+                for item in children:
+                    if item.name.startswith('.') or not item.is_dir(follow_symlinks=False):continue
+                    inspect(Path(item.path))
+                    checked+=1
+                    if checked>=200:break
         except OSError:continue
-        for candidate in [base]+children:
-            try:
-                if not candidate.is_dir() or candidate.is_symlink():continue
-                if any((candidate/name).is_file() for name in ('conversation-index.json','viewer-handoff.json','portable-state.json')) or ((candidate/'markdown').is_dir() and (candidate/'json').is_dir()):
-                    if candidate not in candidates:candidates.append(candidate)
-            except OSError:continue
-    source=str(candidates[0]) if candidates else ''
-    return {'source':source,'up':int(settings.get('scan_up',0)) if selected and source==str(selected) else 0,
-            'source_candidates':[str(p) for p in candidates], 'drive':drive_suggestion(refresh=refresh)}
+    rows=sorted(results.values(),key=lambda r:(not r['selected'],-r['modified'],r['path'].casefold()))[:12]
+    return dict(folders=rows,missing=bool(selected and selected not in results))
+
+def quick_setup(settings,app,refresh=False,downloads=None):
+    data=export_suggestions(settings,app,downloads)
+    candidates=[item['path'] for item in data['folders']]
+    source=candidates[0] if candidates else ''
+    return {'source':source,'up':int(settings.get('scan_up',0)) if source and data['folders'][0]['selected'] else 0,
+            'source_candidates':candidates,'drive':drive_suggestion(refresh=refresh)}
 
 def open_folder(path,create=False):
     if not str(path).strip():raise ValueError('Choose a local ZIP folder first.')

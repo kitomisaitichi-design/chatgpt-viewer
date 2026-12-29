@@ -65,7 +65,7 @@ def prefer_signal(first,second):
     return second if strength(second)>strength(first) else first
 
 @lru_cache(maxsize=1024)
-def _header(path,mtime,size):
+def _header(path,mtime,size,identity,changed):
     try:
         with Path(path).open(encoding='utf-8-sig',errors='replace') as stream:head=stream.read(131072)
     except OSError:return {}
@@ -93,7 +93,7 @@ def _header(path,mtime,size):
 def source_header(path):
     path=Path(path)
     if path.suffix.lower()!='.json':return {}
-    try:st=path.stat();return dict(_header(str(path),st.st_mtime_ns,st.st_size))
+    try:st=path.stat();return dict(_header(str(path),st.st_mtime_ns,st.st_size,st.st_ino,st.st_ctime_ns))
     except OSError:return {}
 
 def source_surface_hint(path):return surface_signal(source_header(path))

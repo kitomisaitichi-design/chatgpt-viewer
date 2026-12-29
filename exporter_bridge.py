@@ -49,13 +49,13 @@ _metadata_cache=OrderedDict();_metadata_lock=threading.RLock()
 
 def read_metadata(path):
     """Share fingerprinted metadata only; do not retain exporter logs/job internals."""
-    path=Path(path);stat=path.stat();key=(str(path.resolve()),stat.st_size,stat.st_mtime_ns)
+    path=Path(path);stat=path.stat();key=(str(path.resolve()),stat.st_size,stat.st_mtime_ns,stat.st_ino,stat.st_ctime_ns)
     if stat.st_size>META_LIMIT:raise ValueError('Exporter metadata exceeds the 128 MiB limit.')
     with _metadata_lock:
         if key in _metadata_cache:_metadata_cache.move_to_end(key);return _metadata_cache[key]
         data=json.loads(path.read_text(encoding='utf-8-sig'))
         after=path.stat()
-        if (after.st_size,after.st_mtime_ns)!=(stat.st_size,stat.st_mtime_ns):raise ValueError(path.name+' changed while reading. Retry after the exporter finishes saving.')
+        if (after.st_size,after.st_mtime_ns,after.st_ino,after.st_ctime_ns)!=key[1:]:raise ValueError(path.name+' changed while reading. Retry after the exporter finishes saving.')
         if isinstance(data,dict):
             data={**{k:data[k] for k in ('schema','version','library','scope','scope_key') if k in data},'entries':data.get('entries',[]) if data.get('schema')=='chatgpt-library-index/v1' else entries(data)}
         for old in list(_metadata_cache):
@@ -106,7 +106,7 @@ def attachment_records(entry,root):
     return result
 
 _cache=OrderedDict();_lock=threading.Lock();_roots_cache={}
-def inspect_folder(path):
+def inspect_folder(path,refresh=False):
     selected=Path(path).expanduser().resolve()
     if not selected.is_dir():raise ValueError('Choose an existing exporter folder.')
     parent=selected.parent
@@ -114,20 +114,21 @@ def inspect_folder(path):
     from discovery import iter_documents
     names=('viewer-handoff.json','portable-state.json','conversation-index.json')
     with _lock:cached_roots=_roots_cache.get(str(root))
-    if cached_roots and time.monotonic()-cached_roots[0]<10:indexes=cached_roots[1]
+    if not refresh and cached_roots and time.monotonic()-cached_roots[0]<10:indexes=cached_roots[1]
     else:
         status={'errors':[]}
-        indexes=[p for p in iter_documents(root,root,threading.Event(),status,Path(__file__).parent) if p.name in names]
+        indexes=[p for p in iter_documents(root,root,threading.Event(),status,Path(__file__).parent) if p.name.lower() in names]
         if status['errors']:raise ValueError('Export inspection: '+'; '.join(status['errors'][:4]))
         with _lock:
             _roots_cache[str(root)]=(time.monotonic(),indexes)
             if len(_roots_cache)>6:_roots_cache.pop(next(iter(_roots_cache)))
     indexes=[p for p in indexes if p.is_file()]
     indexes.sort(key=lambda p:(p.name=='conversation-index.json',p.name!='viewer-handoff.json',str(p)))
-    fingerprint=tuple((str(p),p.stat().st_mtime_ns,p.stat().st_size) for p in indexes);key=(str(root),fingerprint)
+    from scan_cache import stamp
+    fingerprint=tuple((str(p),stamp(p.stat())) for p in indexes);key=(str(root),fingerprint)
     with _lock:
         cached=_cache.get(key)
-        if cached and time.monotonic()-cached[0]<10:return dict(cached[1])
+        if not refresh and cached and time.monotonic()-cached[0]<10:return dict(cached[1])
     merged={};owners={};warnings=[];version=''
     for p in indexes:
         try:

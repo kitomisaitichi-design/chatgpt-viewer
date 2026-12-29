@@ -3,6 +3,7 @@ import json, threading
 from collections import OrderedDict
 from concurrent.futures import Future
 from pathlib import Path
+from scan_cache import stamp
 from bisect import bisect_left,bisect_right
 
 class IndexedRows(list):
@@ -48,7 +49,7 @@ class SourceReader:
         self.lock=threading.RLock();self.entries=OrderedDict();self.pending={}
         self.reads=0;self.hits=0
     def entry(self,cid,path):
-        path=Path(path);st=path.stat();key=(str(path.resolve()),st.st_mtime_ns,st.st_size,cid)
+        path=Path(path);st=path.stat();key=(str(path.resolve()),stamp(st),st.st_size,cid)
         if st.st_size>512*1024*1024:raise ValueError('File over 512 MiB; split the export first.')
         with self.lock:
             if key in self.entries:
@@ -59,6 +60,7 @@ class SourceReader:
         if not owner:return future.result(timeout=60)
         try:
             text=path.read_text(encoding='utf-8-sig',errors='replace' if path.suffix.lower()=='.md' else 'strict')
+            if stamp(path.stat())!=key[1]:raise ValueError('Conversation changed while reading. Open it again when saving finishes.')
             raw=native_conversation(text,path) if path.suffix.lower()=='.jsonl' else json.loads(text) if path.suffix.lower()!='.md' else None
             if isinstance(raw,list):raw=next((x for x in raw if isinstance(x,dict) and str(x.get('conversation_id') or x.get('id'))==cid),{})
             if isinstance(raw,dict) and isinstance(raw.get('conversation'),dict):raw=raw['conversation']

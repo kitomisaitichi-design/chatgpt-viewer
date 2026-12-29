@@ -1,5 +1,26 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
-const context={window:{},Intl,Date};vm.createContext(context);for(const name of ['catalog-model.js','organization.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'../web',name),'utf8'),context);
+const context={window:{},Intl,Date};vm.createContext(context);for(const name of ['catalog-model.js','organization.js','rescan.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'../web',name),'utf8'),context);
+const schedule=context.window.RescanSchedule,settingsOnReturn={refreshOnReturn:true,scan_start:'local'};
+assert(schedule.returning(settingsOnReturn,{finished:10},90000,50000));
+assert(!schedule.returning(settingsOnReturn,{finished:40},90000,50000));
+assert(!schedule.returning(settingsOnReturn,{finished:10},90000,80000));
+assert(!schedule.returning({...settingsOnReturn,scanPaused:true},{},90000,50000));
+assert(!schedule.returning({...settingsOnReturn,refreshOnReturn:false},{},90000,50000));
+assert(!schedule.due(settingsOnReturn,{},90000,50000));
+assert(schedule.due({...settingsOnReturn,autoRefresh:true},{},90000,50000));
+{
+ const win=new EventTarget(),doc=new EventTarget(),storage=new Map(),returns=[];
+ win.sessionStorage={setItem:(k,v)=>storage.set(k,v),getItem:k=>storage.get(k),removeItem:k=>storage.delete(k)};
+ schedule.onReturn(win,doc,t=>returns.push(t));
+ win.dispatchEvent(new Event('blur'));doc.hidden=true;doc.dispatchEvent(new Event('visibilitychange'));
+ win.dispatchEvent(new Event('focus'));assert.equal(returns.length,0);
+ doc.hidden=false;doc.dispatchEvent(new Event('visibilitychange'));win.dispatchEvent(new Event('focus'));
+ assert.equal(returns.length,1);
+ win.dispatchEvent(new Event('pagehide'));assert.equal(storage.size,1);
+ const next=new EventTarget();next.sessionStorage=win.sessionStorage;
+ schedule.onReturn(next,new EventTarget(),t=>returns.push(t));
+ assert.equal(returns.length,2);assert.equal(storage.size,0);
+}
 const model=context.window.CatalogModel,order=context.window.SidebarOrder,title=c=>c.alias||c.title,kind=c=>c.kind;
 const time=value=>model.dayBoundary(value),chats=[
  {id:'a',title:'Original café',alias:'Renamed report',project:'Energy',category:'Research',kind:'work',created:time('2024-12-04'),updated:time('2025-01-05'),pinned:1,position:10},
@@ -31,6 +52,14 @@ assert.equal(model.lookup(titles,'cafe expedition')[0].cid,'exact','Exact titles
 assert.equal(model.lookup(titles,'original report')[0].cid,'alias','Original titles remain searchable after rename');
 assert.equal(model.lookup(titles,'expediton')[0].match,'Similar title','Conservative typo fallback should be labeled');
 assert.equal(model.lookup(titles,'')[0],undefined);
+for(const link of ['https://chatgpt.com/c/exact?model=auto','https://chat.openai.com/g/custom/c/exact#turn']){
+ assert.equal(model.lookup(titles,link)[0].cid,'exact');
+ assert.deepEqual(ids(model.filter(titles,{query:link},{},title)),['exact']);
+}
+assert.equal(model.lookup(titles,'alias')[0].match,'Conversation ID');
+assert.equal(model.lookup(titles,'https://chatgpt.com/c/hidden').length,0);
+assert(!model.linkedId('https://chatgpt.com.other.site/c/alias'));
+assert(!model.linkedId('https://example.com/c/alias'));
 assert(!model.lookup(titles,'cafe expedition').some(hit=>hit.cid==='hidden'));
 assert.equal(model.lookup([{id:'loose',title:'Planetary long research',updated:9},{id:'phrase',title:'Branch planet research',updated:1}],'planet research')[0].cid,'phrase','A literal phrase outranks scattered partial words');
 titles[2].alias='Changed alias';assert.equal(model.lookup(titles,'changed alias')[0].cid,'alias','Rename invalidates normalized metadata');

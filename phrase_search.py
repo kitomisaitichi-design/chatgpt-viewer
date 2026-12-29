@@ -4,6 +4,7 @@ Candidate terms come from FTS; the verifier preserves word order and checks
 original text. No embeddings or archive-wide text scan are needed.
 """
 import math,re,sqlite3,unicodedata
+from functools import lru_cache
 
 WORD=re.compile(r'[^\W_]+',re.U)
 def normal(text):return unicodedata.normalize('NFKC',text).casefold()
@@ -44,7 +45,7 @@ def stems(words):
         return {r[0] for r in db.execute('SELECT term FROM terms')}
     finally:db.close()
 
-def near_phrase(text,query,typos=True):
+def near_phrase(text,query,typos=True,*,distance=edit_distance):
     words=query.strip().split()
     if words:
         pattern=r'\s+'.join(re.escape(w) for w in words)
@@ -66,7 +67,7 @@ def near_phrase(text,query,typos=True):
     budget=min(4,max(2,math.ceil(len(wanted)/4)))
     best=None
     for start,(token,pos) in enumerate(tokens):
-        if edit_distance(wanted[0],token,2)>2 and not(len(wanted)==1 and len(wanted[0])>=3 and token.startswith(wanted[0])):continue
+        if distance(wanted[0],token,2)>2 and not(len(wanted)==1 and len(wanted[0])>=3 and token.startswith(wanted[0])):continue
         # Ordered alignment allows one word inserted in the saved phrase.
         paths={(0,0):(0,False)}
         for i in range(len(wanted)):
@@ -75,7 +76,7 @@ def near_phrase(text,query,typos=True):
                 if old is None:continue
                 score,completion=old;word=tokens[start+j][0];term=wanted[i]
                 allowed=2 if len(term)>=4 else 1
-                d=edit_distance(term,word,allowed)
+                d=distance(term,word,allowed)
                 complete=i==len(wanted)-1 and len(term)>=3 and word.startswith(term) and word!=term
                 if complete:d=.25
                 if (complete or d<=allowed) and score+d<=budget:
@@ -92,16 +93,25 @@ def near_phrase(text,query,typos=True):
 def phrase_search(archive,q,typos=False,cid=None,cids=None):
     q=q.strip()[:800];words=[normal(m.group()) for m in WORD.finditer(q)][:48]
     if not q:return {'results':[],'mode':'exact + typos' if typos else 'exact phrase'}
+    # Repeated words occur across thousands of snippets. Keep comparisons
+    # bounded and local to this one request, including the error threshold.
+    distance=lru_cache(maxsize=8192)(edit_distance)
     results=[]
     def add(chat,seq,text,matched):
         if not matched:return
         score,label,pos=matched[:3];end=matched[3] if len(matched)>3 else pos+len(q)
         results.append(dict(cid=chat['id'],seq=seq,title=chat['title'],snippet=text[max(0,pos-70):pos+330],score=score,match=label,matched_text=text[pos:end]))
-    catalog=archive.catalog();updated={c['id']:c.get('updated',0) or 0 for c in catalog}
+    if archive.ui_cache is not None and not archive.ui_cache.get('loading'):
+        with archive.ui_cache_lock:
+            _,catalog,_,indexed=archive._cached_catalog()
+            coverage=dict(available=len(catalog),indexed=indexed)
+    else:
+        catalog=archive.catalog();coverage=archive.coverage()
+    updated={c['id']:c.get('updated',0) or 0 for c in catalog}
     for c in catalog:
         if cid and c['id']!=cid:continue
         if cids is not None and c['id'] not in cids:continue
-        hit=near_phrase(c['title'] or '',q,typos)
+        hit=near_phrase(c['title'] or '',q,typos,distance=distance)
         if ' '.join(normal(q).split()) in normal(c['id']):hit=(0,'Exact phrase',0)
         add(c,-1,c['title'] or c['id'],hit)
     params=[cid] if cid else sorted(cids) if cids is not None else []
@@ -136,12 +146,11 @@ def phrase_search(archive,q,typos=False,cid=None,cids=None):
     for r in rows:
         key=(r['cid'],r['seq'],r['text'])
         if key in seen:continue
-        seen.add(key);matched=near_phrase(r['text'],q,typos)
+        seen.add(key);matched=near_phrase(r['text'],q,typos,distance=distance)
         if matched:add({'id':r['cid'],'title':r['title']},r['seq'],r['text'],matched)
     results.sort(key=lambda r:(r['score'],r['seq']<0,-updated.get(r['cid'],0),r['seq']))
     unique={}
     for r in results:unique.setdefault((r['cid'],r['seq']),r)
     out={'results':list(unique.values())[:240],'mode':'exact + typos' if typos else 'exact phrase','more':len(unique)>240}
-    coverage=archive.coverage()
     if coverage['available']>coverage['indexed']:out['notice']=f"Content search covers {coverage['indexed']} indexed of {coverage['available']} available chats."
     return out

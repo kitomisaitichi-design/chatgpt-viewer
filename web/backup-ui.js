@@ -1,11 +1,16 @@
 'use strict';
 (()=>{
- let snapshot=null,open=false,timer=null,parents=[{id:'root',name:'My Drive'}],lastImported=0,submitting=false,polling=null;const pendingActions=new Set();
+ let snapshot=null,open=false,timer=null,parents=[{id:'root',name:'My Drive'}],submitting=false,polling=null;const pendingActions=new Set();
  const formatDate=value=>value?new Date(value*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'Not yet';
  const percent=(done,total)=>total?Math.min(100,Math.round(done/total*100)):0;
  const formats=['markdown','json','images','files'];
+ let importing=false;
+ function importStatus(message){
+  const status=$('library-import-status');
+  status.textContent=message;status.hidden=!message;
+ }
  function fields(config){$('backup-follow-exporter').checked=config.follow_exporter!==false;for(const kind of formats)$('backup-include-'+kind).checked=(config.include_formats||formats).includes(kind);$('backup-source').value=config.source||'';$('backup-modes').value=config.modes||'both';$('backup-cadence').value=config.cadence||'daily';$('backup-idle').value=String(config.idle_minutes||10);$('backup-enabled').checked=!!config.enabled;$('backup-hours').value=$('backup-hours-number').value=String(config.interval_hours||24);hourLabel();for(const key of ['idle_required','ac_only','auto_upload','cleanup_extras'])$('backup-'+key.replaceAll('_','-')).checked=config[key]!==false;$('backup-follow-loader').checked=config.source_mode==='loader';$('backup-up').value=String(config.up||0);$('backup-route').value=config.route||'desktop';$('backup-local-folder').value=config.local_folder||'';$('backup-sync-folder').value=config.sync_folder||'';routeControls();sourceControls();}
- function render(data){snapshot=data;const config=data.config,connection=data.connection,p=data.progress||{},view=BackupViewModel.state(data),active=view.busy;health(data,view);
+ function render(data){const previous=snapshot;snapshot=data;const config=data.config,connection=data.connection,p=data.progress||{},view=BackupViewModel.state(data),active=view.busy;health(data,view);
   if(open&&$('backup-follow-loader').checked&&config.source_mode==='loader'){$('backup-source').value=config.source||'';$('backup-up').value=String(config.up||0);}
   if(data.source_counts&&!active){$('backup-counts').textContent=contentSummary(data.source_counts);}
   $('backup-badge').textContent=active?'Working':view.error||view.broken?'Attention':config.enabled?(config.interval_hours+'h'):'Off';$('backup-last').textContent=formatDate(data.last_success||data.last_local);$('backup-next').textContent=config.enabled?('Every '+config.interval_hours+' hours')+(config.idle_required?' · '+config.idle_minutes+' min idle':' · whenever due'):'Off';$('backup-attachments').textContent=data.missing_count===0?'All saved links included':data.missing_count?data.missing_count+' unavailable':'Checked during backup';
@@ -15,14 +20,28 @@
   $('drive-connect').disabled=!connection.client_ready||connection.phase==='waiting';$('drive-connect').title=connection.client_ready?'Sign in to Google in your browser':'Import the Desktop app connection JSON first';for(const id of ['drive-choose','drive-new-folder','drive-folder-use'])$(id).disabled=!connection.connected;
   const downloads=$('backup-downloads');downloads.replaceChildren();for(const mode of ['full','progress'])if(data.files?.[mode]?.sha256&&data.files[mode].exists&&!['changed','missing'].includes(data.files[mode].integrity)){const bytes=data.files[mode].size||0,size=bytes>=1024**3?(bytes/1024**3).toFixed(2)+' GB':bytes>=1024**2?(bytes/1024**2).toFixed(1)+' MB':(bytes/1024).toFixed(1)+' KB';const link=el('a','',(mode==='full'?'Download full ZIP':'Download progress ZIP')+' · '+size);link.href='/api/backup/download?mode='+mode;link.download='Chat-Archive-'+mode+'.zip';link.title=mode==='full'?'Complete exported archive with saved attachments':'Changes since the previous successful backup; the first progress ZIP includes everything';downloads.append(link);if(config.route==='api'&&data.files[mode].webViewLink){const online=el('a','','Open '+mode+' on Drive');online.href=safeOnline(data.files[mode].webViewLink);online.target='_blank';online.rel='noopener noreferrer';downloads.append(online);}}SelectedBackup.renderReceipts(data);
   $('backup-missing').hidden=!data.missing_count;$('backup-missing').querySelector('div').textContent=(data.missing||[]).map(r=>r.document+' → '+r.reference+' ('+r.reason+')').join('\n')+(data.missing_count>100?'\nMore details are included in the ZIP manifest.':'');
-  if(data.last_import?.at>lastImported){lastImported=data.last_import.at;if(p.phase==='Import complete')safeRun(async()=>{await refresh();const state=await api('/api/state');S.settings=state.settings;applySettings();renderSidebar();})();}
+  if(importing&&data!==previous){
+   const complete=data.last_import?.at>importing.after;
+   const failed=!active&&!complete;
+   if(complete||failed){
+    importing=false;
+    const message=complete&&p.phase!=='Import complete'?data.last_import.indexed+' added or updated':
+      p.error||p.message||(complete?'Import complete':'Import stopped. Try again.');
+    importStatus(message);toast(message);window.pollViewer?.();
+   }else if(active)importStatus([p.phase,BackupViewModel.progress(p)].filter(Boolean).join(' · '));
+  }
+  $('welcome-import').disabled=importing||pendingActions.has('welcome-import');
+  $('backup-import-zip').disabled=active||importing||pendingActions.has('backup-import-zip');
+  if(previous&&data.last_import?.restored_settings&&data.last_import.at!==previous.last_import?.at){
+   safeRun(async()=>{const state=await refresh()||await api('/api/state');S.settings=state.settings;applySettings();renderSidebar();Library.schedule();})();
+  }
   if(open&&$('backup-feedback').textContent.startsWith('Creating local ZIPs.')&&!active&&p.phase){feedback(p.error||p.message||p.phase,!!p.error);}
   draftReady(active);
  }
  function health(data,view){let box=$('backup-health');if(!box){box=el('section','backup-health');box.id='backup-health';box.setAttribute('aria-label','Backup health');$('backup-phase').closest('section').before(box);}box.classList.toggle('attention',view.broken);box.replaceChildren();for(const [title,value,note] of [['Local ZIP',view.local,'Last local save: '+formatDate(data.last_local)],['Delivery',view.delivery,'Last confirmed delivery: '+formatDate(data.last_success)],['Schedule',data.config.enabled?'Every '+data.config.interval_hours+' hours':'Off',view.busy?'A job is running':data.queue?.pending?data.queue.pending+' queued jobs':'No job running']]){const card=el('div');card.append(el('small','',title),el('strong','',value),el('small','',note));box.append(card);}}
  function contentSummary(c){return (c.markdown||0)+' Markdown · '+(c.json||0)+' JSON · '+(c.jsonl||0)+' sessions · '+(c.images||0)+' images · '+(c.miscellaneous||0)+' other files · '+(c.indexes||0)+' metadata files · '+BackupViewModel.bytes(c.bytes)+' before compression';}
  function draftReady(active){if(active===undefined){const p=snapshot?.progress||{};active=BackupViewModel.state(snapshot||{}).busy;}$('backup-migrate').hidden=$('backup-route').value!=='desktop';$('backup-migrate').disabled=submitting||!$('backup-sync-folder').value.trim()||!Object.values(snapshot?.files||{}).some(f=>f.exists&&f.sha256);$('backup-run').disabled=submitting||($('backup-route').value==='desktop'?!$('backup-sync-folder').value.trim():!snapshot?.connection.connected||!snapshot?.config.folder_id);}
- async function poll(){if(polling)return polling;clearTimeout(timer);polling=(async()=>{try{render(await api('/api/backup/status'));}catch(e){if(open)$('backup-message').textContent=e.message;}finally{polling=null;timer=setTimeout(poll,open?1500:20000);}})();return polling;}
+ async function poll(){if(polling)return polling;clearTimeout(timer);polling=(async()=>{try{render(await api('/api/backup/status'));return true;}catch(e){if(open)$('backup-message').textContent=e.message;if(importing)importStatus('Waiting for import status…');}finally{polling=null;timer=setTimeout(poll,importing?750:open?1500:20000);}})();return polling;}
  function sourceControls(){const follow=$('backup-follow-loader').checked;for(const id of ['backup-source','backup-browse-source','backup-up'])$(id).disabled=follow;$('backup-boundary').textContent=follow?'Follows Export folders, including its upward depth. Changes there apply to the next backup.':'Custom folder and upward traversal for backups.';}
  function routeControls(){const desktop=$('backup-route').value==='desktop';$('backup-desktop-connection').hidden=!desktop;$('backup-api-connection').hidden=desktop;$('backup-api-destination').hidden=desktop;$('backup-schedule-step').textContent=desktop?'3':'4';$('backup-run').textContent=desktop?'Copy ZIPs to Drive folder':'Back up to Drive now';draftReady();}
  async function save(schedule=false,localOnly=false){const old=snapshot?.config||{};await api('/api/backup/config',{follow_exporter:$('backup-follow-exporter').checked,source:$('backup-source').value.trim(),up:+$('backup-up').value,source_mode:$('backup-follow-loader').checked?'loader':'custom',route:$('backup-route').value,local_folder:$('backup-local-folder').value.trim(),sync_folder:$('backup-sync-folder').value.trim(),modes:$('backup-modes').value,include_formats:formats.filter(kind=>$('backup-include-'+kind).checked),cadence:$('backup-cadence').value,interval_hours:+$('backup-hours-number').value,idle_required:$('backup-idle-required').checked,ac_only:$('backup-ac-only').checked,auto_upload:$('backup-auto-upload').checked,cleanup_extras:$('backup-cleanup-extras').checked,idle_minutes:+$('backup-idle').value});if(!localOnly&&(schedule||$('backup-enabled').checked!==!!old.enabled)){await api('/api/backup/schedule',{enabled:$('backup-enabled').checked});}await poll();}
@@ -49,6 +68,23 @@
  bind('backup-migrate',()=>submit('/api/backup/migrate',{}));
  bind('backup-retry',()=>submit('/api/backup/retry',{}));
  bind('backup-run',()=>submit('/api/backup/run',{upload:true},false));bind('backup-local',()=>submit('/api/backup/run',{upload:false}));bind('backup-cancel',async()=>{await api('/api/backup/cancel',{});await poll();});
- bind('backup-import-zip',async()=>{const result=await api('/api/pick-archive',{});if(result.path){await api('/api/backup/import',{path:result.path,restore_settings:$('backup-restore-settings').checked});await poll();}});
+ async function chooseZip(home){
+  if(importing)return;
+  try{
+   const result=await api('/api/pick-archive',{});
+   if(!result.path)return;
+   if(!await poll())throw Error('Could not check backup status. Try again.');
+   const after=snapshot.last_import?.at||0;
+   if(snapshot.running)throw Error('Wait for the current backup or import to finish.');
+   await api('/api/backup/import',{path:result.path,restore_settings:!home&&$('backup-restore-settings').checked});
+   if(polling)await polling;
+   importing={after};importStatus('Opening ZIP…');await poll();
+  }catch(error){
+   if(!home)throw error;
+   importStatus(error.message);toast(error.message);
+  }
+ }
+ bind('welcome-import',()=>chooseZip(true));
+ bind('backup-import-zip',()=>chooseZip(false));
  setTimeout(poll,2000);
 })();

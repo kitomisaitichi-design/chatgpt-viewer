@@ -4,6 +4,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from atomic_files import atomic_bytes
 
+# These mark migrations of a particular SQLite file, never user preferences.
+LOCAL_SETTINGS={'typeRepairVersion','steadySidebarPolicy','ftsRowMapV1','ftsEpochV1'}
+
 FIELDS = ('category', 'pinned', 'position', 'alias', 'trashed', 'color', 'sticky', 'bookmarked', 'kind_override')
 
 def profile_path():
@@ -48,7 +51,7 @@ class Preferences:
         with self.locked():
             value = self.read() or dict(schema='offline-chat-viewer/preferences-v1')
             if settings is not None:
-                value.setdefault('settings', {}).update({k:v for k,v in settings.items() if k not in ('typeRepairVersion', 'steadySidebarPolicy')})
+                value.setdefault('settings', {}).update({k:v for k,v in settings.items() if k not in LOCAL_SETTINGS})
             if organization is not None:
                 rows = value.setdefault('organization', {})
                 for row in organization:
@@ -62,7 +65,7 @@ def attach(archive, path):
     profile = Preferences(path)
     saved = profile.read()
     if saved:
-        archive.save_settings(saved.get('settings', {}))
+        archive.save_settings({k:v for k,v in saved.get('settings', {}).items() if k not in LOCAL_SETTINGS})
         archive.organize_many([dict(id=cid, **row) for cid,row in saved.get('organization', {}).items()])
         if saved.get('backup'):
             config = archive.data_dir/'backup-config.json'

@@ -56,6 +56,7 @@ class Backups(unittest.TestCase):
         other=Archive(self.base/'restored-data',background_process=False);manager=BackupManager(other,Path(__file__).parents[1])
         try:
             manager.import_zip(self.manager.folder/'Chat-Archive-Full.zip',restore_settings=True);manager.worker.join(10);self.assertEqual(manager.status()['progress']['phase'],'Import complete')
+            self.assertTrue(manager.status()['last_import']['restored_settings'])
             catalog={c['id']:c for c in other.catalog()};restored=catalog['original-markdown-id'];self.assertEqual(restored['created'],100);self.assertEqual(restored['updated'],200);self.assertEqual(restored['kind'],'work');self.assertEqual(Path(restored['path']).stat().st_mtime_ns,s.st_mtime_ns)
             self.assertEqual(other.settings()['positions'],{'original-markdown-id':3});self.assertEqual(other.asset('original-markdown-id','attachments/picture.png').read_bytes(),b'image bytes')
         finally:manager.close();other.close()
@@ -69,6 +70,28 @@ class Backups(unittest.TestCase):
         older=dict(id='backup-chat',title='Old backup',update_time=100,messages=[{'role':'user','content':'Old'}]);new=dict(id='new-chat',title='New imported',update_time=300,messages=[{'role':'user','content':'![saved](../attachments/picture.png)'}]);source=self.base/'import.zip'
         with zipfile.ZipFile(source,'w') as z:z.writestr('archive/json/old.json',json.dumps(older));z.writestr('archive/json/new.json',json.dumps(new));z.writestr('archive/attachments/picture.png',b'imported image')
         self.manager.import_zip(source);self.manager.worker.join(10);catalog={c['id']:c for c in self.a.catalog()};self.assertEqual(catalog['backup-chat']['title'],'Backup chat');self.assertEqual(catalog['new-chat']['title'],'New imported');self.assertEqual(self.a.asset('new-chat','../attachments/picture.png').read_bytes(),b'imported image');self.assertEqual(self.manager.status()['progress']['phase'],'Import complete')
+    def test_standard_zip_repeated_import_respects_removals_and_cached_messages(self):
+        self.a.scan(self.root,0)
+        self.a.remove_local_chat('excluded')
+        self.a.enable_ui_cache()
+        self.a.cache_thread.join(5)
+        source=self.base/'standard.zip'
+        with zipfile.ZipFile(source,'w') as z:
+            z.writestr('conversations.json',json.dumps([
+                dict(id='excluded',title='Previously removed',messages=[dict(role='user',content='skip')]),
+                dict(id='backup-chat',update_time=400,messages=[]),
+                dict(id='arrived',title='Arrived',update_time=500,messages=[dict(role='user',content='new')])]))
+        for count in (1,0):
+            self.manager.import_zip(source);self.manager.worker.join(10)
+            report=self.manager.status()
+            self.assertEqual(report['progress']['phase'],'Import complete')
+            self.assertFalse(report['last_import']['restored_settings'])
+            self.assertEqual(report['last_import']['indexed'],count)
+            self.assertEqual(report['last_import']['excluded'],1)
+            self.assertEqual(self.a.foreground_page('backup-chat')['messages'][0]['text'],'Hello')
+            self.assertEqual(self.a.foreground_page('arrived')['messages'][0]['text'],'new')
+            self.assertNotIn('excluded',self.a.ui_cache['chats'])
+
     def test_schedule_requires_connection_and_idle(self):
         with patch('archive_backup.drive_suggestion',return_value={'sync_folder':''}):
             with self.assertRaises(ValueError):self.manager.schedule(True)

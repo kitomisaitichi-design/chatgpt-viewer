@@ -17,7 +17,7 @@ def sha(path):
 
 
 class LocalChoiceQueue:
-    def __init__(self,archive):
+    def __init__(self,archive,*,resume=True):
         self.archive=archive
         self.lock=threading.RLock()
         self.wakeup=threading.Event()
@@ -30,7 +30,7 @@ class LocalChoiceQueue:
                 mode TEXT NOT NULL, source TEXT NOT NULL,state TEXT NOT NULL,
                 error TEXT NOT NULL DEFAULT '',updated REAL NOT NULL)''')
             db.execute("UPDATE local_choice_jobs SET state='queued' WHERE state='running'")
-        self.start()
+        if resume:self.start()
 
     def rows(self):
         with self.archive.connect() as db:

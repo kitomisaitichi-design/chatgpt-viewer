@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from scan_cache import stamp, matches, is_manifest, manifest_source, cached_manifest, summary, prefer_json, same_indexed_content
 from chat_types import surface_signal, source_surface_hint, source_header, canonical_kind, prefer_signal, free_account
 from source_reader import SourceReader, page_rows, native_conversation
 from thread_images import message_images
@@ -15,7 +16,7 @@ APP = Path(__file__).resolve().parent
 # Embedded Windows Python ignores PYTHONPATH; activate the app-local packages explicitly.
 from setup_semantic import activate as activate_semantic
 activate_semantic()
-VERSION = '1.1.40'
+VERSION = '1.2.0'
 from preferences import FIELDS as ORGANIZATION_FIELDS
 UUID = re.compile(r'[a-zA-Z0-9_-]{8,160}')
 from discovery import SKIP,SKIP_LOWER,scan_boundary,iter_documents
@@ -295,6 +296,9 @@ class Archive:
     def __init__(self,data_dir,background_process=True,initialize=True):
         self.data_dir=Path(data_dir);self.data_dir.mkdir(parents=True,exist_ok=True)
         self.dbpath=self.data_dir/'archive.sqlite3';self.lock=threading.RLock(); self.scan_lock=threading.Lock()
+        self._scanner=threading.local()
+        self._catalog_view=None
+        self._settings_writer=None;self._pending_settings={};self._settings_gate=threading.Lock()
         self.profile=None;self.ui_row_revisions={};self.ui_delta_floor=0;self.branch_cache={};self.revision=0;self.cancel_event=threading.Event();self.request_lock=threading.Lock()
         self.background_process=background_process;self.worker=None;self.reader_pool=None;self.reader_future=None;self.source_link_cache={}
         self.source_reader=SourceReader(parse_json,parse_md)
@@ -321,6 +325,10 @@ class Archive:
             CREATE TABLE IF NOT EXISTS remote_chat_state(root TEXT,cid TEXT,scope TEXT,state TEXT,checked REAL,source TEXT,detail TEXT,PRIMARY KEY(root,cid));
             CREATE TABLE IF NOT EXISTS local_removals(cid TEXT PRIMARY KEY,removed REAL);
             CREATE TABLE IF NOT EXISTS scanned_files(path TEXT PRIMARY KEY,fingerprint TEXT,status TEXT);
+            CREATE INDEX IF NOT EXISTS chats_source_path ON chats(path);
+            CREATE INDEX IF NOT EXISTS entries_by_manifest ON manifest_entries(manifest);
+            CREATE TABLE IF NOT EXISTS scan_members(path TEXT,cid TEXT,updated REAL,PRIMARY KEY(path,cid)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS scan_manifests(path TEXT PRIMARY KEY,root TEXT,stamp TEXT,summary TEXT);
             CREATE TABLE IF NOT EXISTS vectors(cid TEXT,seq INTEGER,part INTEGER,hash TEXT,vector BLOB,PRIMARY KEY(cid,seq,part));
             ''')
             organization_columns={r['name'] for r in db.execute('PRAGMA table_info(organization)')}
@@ -333,47 +341,74 @@ class Archive:
             if 'source_updated' not in {r['name'] for r in db.execute('PRAGMA table_info(chats)')}:
                 db.execute('ALTER TABLE chats ADD COLUMN source_updated REAL DEFAULT 0')
             db.execute("UPDATE chats SET kind='chat' WHERE kind NOT IN ('chat','work','codex') AND lower(kind) NOT LIKE '%work%' AND lower(kind) NOT LIKE '%codex%'")
-            db.execute("UPDATE chats SET kind='work' WHERE lower(kind) LIKE '%work%'")
-            db.execute("UPDATE chats SET kind='codex' WHERE lower(kind) LIKE '%codex%'")
+            db.execute("UPDATE chats SET kind='work' WHERE kind!='work' AND lower(kind) LIKE '%work%'")
+            db.execute("UPDATE chats SET kind='codex' WHERE kind!='codex' AND lower(kind) LIKE '%codex%'")
+    @contextmanager
+    def scan_connection(self):
+        """Keep SQLite's page and statement caches between independent file commits."""
+        if getattr(self._scanner,'db',None) is not None:
+            yield self._scanner.db
+            return
+        with self.connect() as db:
+            self._scanner.db=db
+            try:yield db
+            finally:del self._scanner.db
     @contextmanager
     def connect(self):
         # WAL is configured once at initialization. Reader connections never try to
         # change journal mode while the indexing worker owns a write transaction.
+        db=getattr(self._scanner,'db',None)
+        if db is not None:
+            if getattr(self._scanner,'batch',False):yield db
+            else:
+                with db:yield db
+            return
         db=sqlite3.connect(self.dbpath,timeout=5);db.row_factory=sqlite3.Row
         try:
             with db:yield db
         finally:db.close()
     def removed_ids(self):
         with self.connect() as db:return {r[0] for r in db.execute('SELECT cid FROM local_removals')}
+    @staticmethod
+    def _exclude_local(db,cid):
+        # Reopening with the same profile should not rescan the entire FTS index
+        # for every chat previously removed on this device.
+        if not db.execute('INSERT OR IGNORE INTO local_removals VALUES(?,?)',(cid,time.time())).rowcount:return
+        if db.execute("SELECT 1 FROM settings WHERE key='ftsRowMapV1'").fetchone():
+            db.execute('DELETE FROM chunks WHERE rowid IN (SELECT rowid FROM chunk_rows WHERE cid=?)',(cid,))
+            db.execute('DELETE FROM titles WHERE rowid IN (SELECT rowid FROM title_rows WHERE cid=?)',(cid,))
+        else:
+            db.execute('DELETE FROM chunks WHERE cid=?',(cid,))
+            db.execute('DELETE FROM titles WHERE cid=?',(cid,))
+        for table,key in (('messages','cid'),('vectors','cid'),('chunk_rows','cid'),('title_rows','cid'),('manifest_entries','cid'),('organization','cid'),('chats','id')):
+            db.execute('DELETE FROM '+table+' WHERE '+key+'=?',(cid,))
     def remove_local_chat(self,cid):
         # Tombstone and indexes commit together. Concurrent discovery checks this
         # same database before writing, including in the separate scan process.
         with self.lock,self.connect() as db:
-            db.execute('INSERT OR IGNORE INTO local_removals VALUES(?,?)',(cid,time.time()))
-            db.execute('DELETE FROM chunks WHERE cid=?',(cid,))
-            db.execute('DELETE FROM titles WHERE cid=?',(cid,))
-            for table,key in (('messages','cid'),('vectors','cid'),('chunk_rows','cid'),('title_rows','cid'),('manifest_entries','cid'),('organization','cid'),('chats','id')):
-                db.execute('DELETE FROM '+table+' WHERE '+key+'=?',(cid,))
+            self._exclude_local(db,cid)
         self.live_sources.pop(cid,None);self.branch_cache.clear();self.source_link_cache.clear();self.source_reader.clear()
         self.semantic_state['ready']=False;self.revision+=1
         if self.ui_cache is not None:
             with self.ui_cache_lock:
-                self.ui_cache['chats'].pop(cid,None);self.ui_cache['revision']+=1
+                self.ui_cache['removed'].add(cid);self.ui_cache['chats'].pop(cid,None);self.ui_cache['revision']+=1
+                self.ui_delta_floor=self.ui_cache['revision']
                 self.ui_cache['coverage']['available']=len(self.ui_cache['chats'])
         # Shared preferences carry exclusions across portable version folders.
         removed=sorted(self.removed_ids()|set(self.settings().get('deletedLocalChats',[])))
         self.save_settings({'deletedLocalChats':removed})
     def enable_ui_cache(self):
         # The HTTP status path must never wait on filesystem/database activity.
-        self.ui_cache={'chats':{},'settings':self.settings(),'coverage':dict(expected=0,indexed=0,available=0,missing=0,examples=[]),'revision':0,'loading':True}
+        self._catalog_view=None
+        self.ui_cache={'chats':{},'removed':self.removed_ids(),'unavailable':set(),'settings':self.settings(),'coverage':dict(expected=0,indexed=0,available=0,missing=0,examples=[]),'revision':0,'loading':True}
         def load_existing():
             try:
-                self.repair_cached_projects()
                 chats=self.catalog();coverage=self.coverage()
                 with self.ui_cache_lock:
                     for c in chats:
-                        if c['id'] not in self.ui_cache['chats']:self.ui_cache['chats'][c['id']]=c
+                        if c['id'] not in self.ui_cache['removed'] and c['id'] not in self.ui_cache['unavailable'] and c['id'] not in self.ui_cache['chats']:self.ui_cache['chats'][c['id']]=c
                     self.ui_cache['coverage']=coverage;self.ui_cache['loading']=False;self.ui_cache['revision']+=1;self.ui_delta_floor=self.ui_cache['revision']
+                self.repair_cached_projects()
                 self.repair_cached_types()
             except Exception as e:
                 self.status.setdefault('errors',[]).append('Cached archive read: '+str(e))
@@ -384,16 +419,27 @@ class Archive:
         # message indexes, original files, content hashes or local organization.
         candidates={}
         with self.connect() as db:
-            for row in db.execute('SELECT cid,metadata FROM manifest_entries'):
+            for row in db.execute("SELECT e.cid,e.metadata FROM manifest_entries e JOIN chats c ON c.id=e.cid WHERE COALESCE(c.project,'')=''"):
+                if self.cache_stop.is_set():return
                 entry=normalize_entry(json.loads(row['metadata']),row['cid']) or {}
                 name=entry.get('project')
                 if isinstance(name,str) and name:
                     candidates.setdefault(row['cid'],set()).add(name)
+        repaired={}
         with self.lock,self.connect() as db:
             for cid,names in candidates.items():
                 if self.cache_stop.is_set():break
-                if len(names)==1:db.execute("UPDATE chats SET project=? WHERE id=? AND COALESCE(project,'')=''",(next(iter(names)),cid))
+                if len(names)==1:
+                    name=next(iter(names))
+                    if db.execute("UPDATE chats SET project=? WHERE id=? AND COALESCE(project,'')=''",(name,cid)).rowcount:repaired[cid]=name
             if db.total_changes:self.revision+=1
+        if repaired and self.ui_cache is not None:
+            with self.ui_cache_lock:
+                for cid,name in repaired.items():
+                    row=self.ui_cache['chats'].get(cid)
+                    if row and not row.get('project'):
+                        row['project']=name;self.ui_row_revisions[cid]=self.ui_cache['revision']+1
+                self.ui_cache['revision']+=1
     def repair_cached_types(self):
         # Read saved receipt metadata only, never reparse all conversation bodies.
         signals={}
@@ -430,7 +476,7 @@ class Archive:
                     if c and c['kind']!='codex' and (c['kind']!=kind or c.get('kind_evidence')!=evidence):
                         c.update(kind=kind,kind_evidence=evidence);self.ui_cache['revision']+=1;self.ui_row_revisions[cid]=self.ui_cache['revision']
 
-    def announce_source(self,f,root):
+    def announce_source(self,f,root,removed=None):
         if f.suffix.lower()=='.json':
             header=source_header(f)
             cid=header.get('conversation_id') or header.get('id') or infer_id(f)
@@ -444,14 +490,17 @@ class Archive:
             parsed=parse_md(head,f)
             if parsed and self.live_sources.get(parsed['id'],{}).get('path','').lower().endswith('.json'):return
         else:return
-        if not parsed or parsed['id'] in self.removed_ids():return
+        if not parsed or parsed['id'] in (self.removed_ids() if removed is None else removed):return
         c={k:v for k,v in parsed.items() if k!='messages'}
-        stat=f.stat();c.update(path=str(f),fingerprint=str(stat.st_mtime_ns)+':'+str(stat.st_size),count=0,folder=str(f.parent.relative_to(root)),loaded=False)
+        stat=f.stat();c.update(path=str(f),fingerprint=stamp(stat),count=0,folder=str(f.parent.relative_to(root)),loaded=False)
         self.live_sources[c['id']]=c
-    def publish_sources(self,sources,coverage=None):
-        if self.ui_cache is None:return
-        removed=self.removed_ids();sources=[c for c in sources if c['id'] not in removed]
-        with self.ui_cache_lock:new_ids={c['id'] for c in sources if c['id'] not in self.ui_cache['chats']}
+    def refresh_native_coverage(self):
+        sources=[c for c in self.catalog() if c.get('kind')=='codex' and c.get('path','').lower().endswith('.jsonl')]
+        self.publish_sources(sources,self.coverage(),reconcile='native')
+    def publish_sources(self,sources,coverage=None,*,reconcile=None):
+        if self.ui_cache is None or (not sources and coverage is None):return
+        with self.ui_cache_lock:
+            new_ids={c['id'] for c in sources if c['id'] not in self.ui_cache['chats'] and c['id'] not in self.ui_cache['removed']}
         organization={}
         if new_ids:
             with self.connect() as db:
@@ -460,13 +509,29 @@ class Archive:
                     if row:organization[cid]={k:row[k] for k in ORGANIZATION_FIELDS}
         with self.ui_cache_lock:
             changed=False
+            if reconcile:
+                # Only retire provisional rows within this worker's scope.
+                # A missing source is reversible and never a local deletion.
+                present={c['id'] for c in sources}
+                for cid,old in list(self.ui_cache['chats'].items()):
+                    native=old.get('kind')=='codex' and old.get('path','').lower().endswith('.jsonl')
+                    if old.get('loaded') or cid in present or native!=(reconcile=='native'):continue
+                    self.ui_cache['chats'].pop(cid)
+                    self.ui_cache['unavailable'].add(cid)
+                    self.ui_row_revisions.pop(cid,None)
+                    changed=True
             for c in sources:
+                if c['id'] in self.ui_cache['removed']:continue
+                self.ui_cache['unavailable'].discard(c['id'])
                 old=self.ui_cache['chats'].get(c['id'],{})
                 if old.get('path','').lower().endswith('.json') and c.get('path','').lower().endswith('.md') and Path(old['path']).is_file():continue
                 merged={**dict(category='',pinned=0,position=0,alias='',trashed=0,color='',sticky=0,bookmarked=0,kind_override=''),**old,**c}
                 if not old:merged.update(organization.get(c['id'],{}))
-                if old.get('loaded') and not c.get('loaded') and old.get('path')==c.get('path') and (not c.get('fingerprint') or old.get('fingerprint')==c.get('fingerprint')):
-                    merged.update(loaded=True,count=old.get('count',0),fingerprint=old.get('fingerprint',''))
+                previous=old.get('fingerprint') or ''
+                incoming=c.get('fingerprint') or ''
+                same=not incoming or previous==incoming or (previous.count(':')==1 and incoming.startswith(previous+':'))
+                if old.get('loaded') and not c.get('loaded') and old.get('path')==c.get('path') and same:
+                    merged.update(loaded=True,count=old.get('count',0),fingerprint=incoming or previous)
                 if merged!=old:self.ui_cache['chats'][c['id']]=merged;self.ui_row_revisions[c['id']]=self.ui_cache['revision']+1;changed=True
             if coverage is not None and coverage!=self.ui_cache['coverage']:self.ui_cache['coverage']=coverage;changed=True
             if changed:self.ui_cache['revision']+=1
@@ -474,15 +539,25 @@ class Archive:
         if self.ui_cache is not None:
             with self.ui_cache_lock:self.ui_cache['settings'].update(values)
         def persist():
-            try:self.save_settings(values)
-            except Exception as e:self.status.setdefault('errors',[]).append('Saving settings: '+str(e))
-        threading.Thread(target=persist,daemon=True).start()
+            while True:
+                with self._settings_gate:
+                    if not self._pending_settings:
+                        self._settings_writer=None;return
+                    batch=self._pending_settings;self._pending_settings={}
+                try:self.save_settings(batch,update_cache=False)
+                except Exception as e:self.status.setdefault('errors',[]).append('Saving settings: '+str(e))
+        with self._settings_gate:
+            self._pending_settings.update(values)
+            if self._settings_writer is None:
+                self._settings_writer=threading.Thread(target=persist,daemon=True)
+                self._settings_writer.start()
     def foreground_page(self,cid,*args):
         if self.ui_cache is not None:
             with self.ui_cache_lock:c=self.ui_cache['chats'].get(cid)
+            # Indexed pages and fragments must use the same committed revision.
+            # The export on disk may be incomplete or now belong to another ID.
+            if c and c.get('loaded'):return self.page(cid,*args)
             if c and Path(c['path']).is_file() and Path(c['path']).suffix.lower() in ('.md','.json','.jsonl'):
-                stat=Path(c['path']).stat()
-                if c.get('loaded') and c.get('fingerprint')==str(stat.st_mtime_ns)+':'+str(stat.st_size):return self.page(cid,*args)
                 return self.read_source_page(cid,c['path'],*args)
         return self.page(cid,*args)
     def read_source_page(self,cid,path,*args):
@@ -501,7 +576,7 @@ class Archive:
             message=d['messages'][int(seq)];exact=source_links(message.get('metadata') or message)
         if requested and all(ref in exact for ref in requested[:100]):
             return {ref:exact[ref] for ref in requested[:100]}
-        key=(cid,str(path),path.stat().st_mtime_ns)
+        key=(cid,str(path),stamp(path.stat()))
         if key not in self.source_link_cache:
             links={}
             for node in (d.get('mapping') or {}).values():
@@ -528,9 +603,7 @@ class Archive:
             c=None
             if self.ui_cache is not None:
                 with self.ui_cache_lock:c=self.ui_cache['chats'].get(cid)
-            fresh=False
-            if c and Path(c['path']).is_file():
-                st=Path(c['path']).stat();fresh=not c.get('loaded') or c.get('fingerprint')!=f'{st.st_mtime_ns}:{st.st_size}'
+            fresh=c and not c.get('loaded') and Path(c['path']).is_file()
             if fresh:
                 rows=self.source_reader.rows(cid,c['path']);row=next((m for m in rows if m['seq']==seq),None)
             else:
@@ -540,90 +613,137 @@ class Archive:
         if not row:raise ValueError('Saved message not found.')
         text=row['text'];part=bounded_text(text[offset:offset+budget],budget);end=offset+len(part)
         return dict(text=part,next_offset=end,complete=end>=len(text),length=len(text))
+    def _cached_catalog(self):
+        # Called under ui_cache_lock. Rebuild once per revision, not on every
+        # status poll or every 25-row page.
+        cache=self.ui_cache
+        if self._catalog_view is None or self._catalog_view[0]!=cache['revision']:
+            rows=tuple(cache['chats'].values())
+            self._catalog_view=(cache['revision'],rows,{c['id']:i for i,c in enumerate(rows)},
+                                sum(bool(c.get('loaded')) for c in rows))
+        return self._catalog_view
     def catalog_batch(self,offset=0,limit=25,priority=''):
         offset=max(0,int(offset));limit=max(1,min(int(limit),25))
         if self.ui_cache is not None:
-            with self.ui_cache_lock:
-                rows=list(self.ui_cache['chats'].values());revision=self.ui_cache['revision']
-        else:rows=self.catalog();revision=self.revision
-        # Cache insertion order only grows. Updates keep their original slots,
-        # so discovery can continue while offset-based batches are downloaded.
-        if priority:
-            chosen=next((c for c in rows if c['id']==priority),None)
-            if chosen:rows=[chosen]+[c for c in rows if c['id']!=priority]
-            else:priority=''
+            with self.ui_cache_lock:revision,rows,indices,_=self._cached_catalog()
+            slot=indices.get(priority)
+        else:
+            rows=self.catalog();revision=self.revision
+            slot=next((i for i,c in enumerate(rows) if c['id']==priority),None)
+        if slot is None:priority=''
         batch=[];size=0
-        for c in rows[offset:offset+limit]:
+        for i in range(offset,min(len(rows),offset+limit)):
+            # Present one priority item first without reshuffling the full list.
+            index=i if slot is None or i>slot else slot if i==0 else i-1
+            c=rows[index]
             n=len(json.dumps(c,ensure_ascii=False,separators=(',',':')).encode())
             if batch and size+n>16*1024:break
             batch.append(c);size+=n
         next_offset=offset+len(batch)
         return dict(chats=batch,revision=revision,offset=offset,nextOffset=next_offset if next_offset<len(rows) else None,total=len(rows),priority=priority)
     def state(self,since=None,limit=None,priority=''):
+        try:previous=int(since) if since is not None else -1
+        except (ValueError,TypeError):previous=-1
         if self.ui_cache is not None:
             with self.ui_cache_lock:
-                cache=self.ui_cache;revision=cache['revision'];chats=list(cache['chats'].values()) if since is None or str(revision)!=str(since) else None
-                coverage=dict(cache['coverage']);coverage['available']=max(coverage['available'],len(cache['chats']));coverage['indexed']=sum(bool(c.get('loaded')) for c in cache['chats'].values())
-                result=dict(chats=chats,revision=revision,coverage=coverage,settings=dict(cache['settings']),scan=dict(self.status),semantic=dict(self.semantic_state),cacheLoading=cache['loading'])
+                cache=self.ui_cache;revision,rows,_,indexed=self._cached_catalog()
+                changed=previous!=revision
+                coverage=dict(cache['coverage']);coverage['available']=max(coverage['available'],len(rows));coverage['indexed']=indexed
+                result=dict(chats=None,revision=revision,coverage=coverage,settings=dict(cache['settings']),
+                            removed=sorted(cache['removed']),unavailable=sorted(cache['unavailable']),scan=dict(self.status),semantic=dict(self.semantic_state),cacheLoading=cache['loading'])
+                if changed and limit is None:result['chats']=list(rows)
+                elif changed and self.ui_delta_floor<=previous<revision:
+                    changes=[]
+                    for cid,rev in self.ui_row_revisions.items():
+                        if rev>previous and cid in cache['chats']:changes.append(cache['chats'][cid])
+                        if len(changes)>100:break
+                    if len(changes)<=100 and sum(len(json.dumps(c)) for c in changes)<128*1024:
+                        result.update(chats=changes,delta=True)
         else:
-            revision=self.revision
-            result=dict(chats=self.catalog() if since is None or str(revision)!=str(since) else None,
-                        revision=revision,coverage=self.coverage(),settings=self.settings(),scan=dict(self.status),semantic=dict(self.semantic_state))
-        result['removed']=sorted(self.removed_ids())
-        if limit is not None and result['chats'] is not None:
-            try:previous=int(since) if since is not None else -1
-            except (ValueError,TypeError):previous=-1
-            if self.ui_cache is not None and previous>=self.ui_delta_floor:
-                with self.ui_cache_lock:
-                    changes=[c for cid,c in self.ui_cache['chats'].items() if self.ui_row_revisions.get(cid,0)>previous]
-                    size=sum(len(json.dumps(c)) for c in changes)
-                    if len(changes)<=100 and size<128*1024:
-                        result['chats']=changes;result['delta']=True
-                        result['settings']={k:result['settings'][k] for k in ('scan_start','scan_up','scanPaused') if k in result['settings']}
-                        return result
+            revision=self.revision;changed=previous!=revision
+            result=dict(chats=self.catalog() if changed and limit is None else None,revision=revision,coverage=self.coverage(),
+                        settings=self.settings(),removed=sorted(self.removed_ids()),scan=dict(self.status),semantic=dict(self.semantic_state))
+        if limit is not None and changed and result['chats'] is None:
             page=self.catalog_batch(0,limit,priority or result['settings'].get('lastChat',''))
             result['chats']=page.pop('chats');result['catalog']=page;result['revision']=page['revision']
         if limit is not None and since is not None:
-            # Reading positions/organization can be large. Polls only need scan settings.
             result['settings']={k:result['settings'][k] for k in ('scan_start','scan_up','scanPaused') if k in result['settings']}
         return result
-    def request_scan(self,start,up=2):
-        # A new request cancels the old producer and queued work, rather than being dropped.
+    def request_scan(self,start,up=2,*,automatic=None):
+        # Reject missing destinations before disturbing a working scan.
+        if not str(start).strip():raise ValueError('Choose an export folder first.')
+        path,_=scan_boundary(start,up)
+        up=max(0,min(4,int(up)))
         with self.request_lock:
+            target=(str(path),up)
+            if automatic:
+                # Another tab may have paused, switched folders or just finished
+                # a scan after this tab last received its state.
+                saved=self.ui_cache['settings'] if self.ui_cache is not None else self.settings()
+                if (saved.get(automatic) is not True or saved.get('scanPaused') or
+                    self.status.get('scanning') or time.time()-self.status.get('finished',0)<60 or
+                    (saved.get('scan_start'),saved.get('scan_up',0))!=target):return False
+            if (self.status.get('scanning') and not self.cancel_event.is_set()
+                    and getattr(self,'_scan_target',None)==target):return False
+            self._scan_target=target
             self.cancel_event.set();event=threading.Event();self.cancel_event=event
-            self.save_settings_later({'scan_start':str(Path(start).expanduser().resolve()),'scan_up':int(up),'scanPaused':False}) if self.ui_cache is not None else self.save_settings({'scan_start':str(Path(start).expanduser().resolve()),'scan_up':int(up),'scanPaused':False})
-            self.status.update(scanning=True,phase='Starting background discovery')
-            threading.Thread(target=self.process_scan if self.background_process else self.scan,args=(start,up,event),daemon=True).start()
+            values={'scan_start':str(path),'scan_up':up,'scanPaused':False}
+            if self.ui_cache is not None:self.save_settings_later(values)
+            else:self.save_settings(values)
+            self.status=dict(scanning=True,phase='Starting background discovery',files=0,indexed=0,
+                             processed=0,errors=[],roots=[str(path)],started=time.time())
+            target_fn=self.process_scan if self.background_process else self.scan
+            self._scan_thread=threading.Thread(target=target_fn,args=(path,up,event),daemon=True)
+            self._scan_thread.start()
+            return True
     def process_scan(self,start,up,event):
         with self.scan_lock:
             if event.is_set():return
             updates=self.mp.Queue(maxsize=4);cancel=self.mp.Event()
             worker=self.mp.Process(target=scan_worker,args=(str(self.data_dir),str(start),up,updates,cancel,self.foreground),daemon=True)
-            self.worker=worker;last_revision=0
+            self.worker=worker;last_revision=0;complete=False
+            def accept(update):
+                nonlocal last_revision,complete
+                status,revision,sources,coverage=update
+                if event.is_set():return
+                self.publish_sources(sources,coverage,reconcile='exports' if coverage is not None else None)
+                with self.request_lock:
+                    if event is not self.cancel_event or event.is_set():return
+                    # The child can send its final message before it exits. Keep
+                    # ownership until the queue is drained and the process joined.
+                    complete=coverage is not None
+                    self.status=dict(status,scanning=True)
+                    if revision!=last_revision:
+                        self.revision+=1;last_revision=revision;self.semantic_state['ready']=False
             try:
                 worker.start()
                 while worker.is_alive():
                     if event.is_set():
-                        cancel.set();worker.join(timeout=.3)
+                        cancel.set()
+                        deadline=time.monotonic()+1
+                        while worker.is_alive() and time.monotonic()<deadline:
+                            try:updates.get(timeout=.05)
+                            except queue.Empty:pass
                         if worker.is_alive():worker.terminate()
                         worker.join(timeout=2);break
-                    try:
-                        status,revision,sources,coverage=updates.get(timeout=.1)
-                        self.publish_sources(sources,coverage)
-                        self.status=status
-                        if revision!=last_revision:self.revision+=1;last_revision=revision;self.semantic_state['ready']=False
+                    try:accept(updates.get(timeout=.1))
                     except queue.Empty:pass
                 if not event.is_set():
                     while True:
-                        try:
-                            status,revision,sources,coverage=updates.get_nowait();self.status=status;self.publish_sources(sources,coverage)
-                            if revision!=last_revision:self.revision+=1;last_revision=revision;self.semantic_state['ready']=False
+                        try:accept(updates.get_nowait())
                         except queue.Empty:break
-                    if worker.exitcode not in (None,0):self.status.update(phase='Background scan failed · see console',scanning=False)
-                else:self.status.update(phase='Scan stopped · cached chats remain available',scanning=False)
-            except Exception as e:self.status.update(phase='Background scan failed',scanning=False,errors=[str(e)])
+                    if worker.exitcode!=0 or not complete:
+                        raise RuntimeError('Discovery exited before the final catalog was received. Scan again to resume.')
+            except Exception as e:
+                with self.request_lock:
+                    if event is self.cancel_event:self.status.update(phase='Background scan failed',errors=[str(e)])
             finally:
-                self.status['scanning']=False;self.worker=None;updates.close()
+                if worker.is_alive():worker.terminate();worker.join(timeout=2)
+                updates.close();self.worker=None
+                with self.request_lock:
+                    if event is self.cancel_event:
+                        if event.is_set():self.status.update(phase='Scan paused · cached chats remain available')
+                        self.status.update(scanning=False,current_file='',finished=time.time())
     @contextmanager
     def foreground_read(self):
         with self.foreground_lock:self.foreground_count+=1;self.foreground.set()
@@ -636,24 +756,33 @@ class Archive:
         while self.foreground.is_set() and not self.cancel_event.is_set():time.sleep(.01)
     def close(self):
         self.cancel_event.set();self.cache_stop.set()
-        if self.worker and self.worker.is_alive():self.worker.terminate();self.worker.join(timeout=2)
+        thread=getattr(self,'_scan_thread',None)
+        if thread and thread is not threading.current_thread():thread.join(timeout=4)
         if self.reader_pool:self.reader_pool.shutdown(wait=False,cancel_futures=True)
         self.source_reader.clear()
         if self.cache_thread and self.cache_thread.is_alive():self.cache_thread.join(timeout=5)
+        writer=self._settings_writer
+        if writer:writer.join(timeout=6)
     def stop_scan(self):
-        self.cancel_event.set();self.save_settings_later({'scanPaused':True}) if self.ui_cache is not None else self.save_settings({'scanPaused':True})
-        if self.status.get('scanning'):self.status['phase']='Stopping background scan'
+        with self.request_lock:
+            self.cancel_event.set()
+            if self.ui_cache is not None:self.save_settings_later({'scanPaused':True})
+            else:self.save_settings({'scanPaused':True})
+            self.status.update(scanning=False,phase='Scan paused · cached chats remain available')
     def settings(self):
         with self.connect() as db:return {r['key']:json.loads(r['value']) for r in db.execute('SELECT * FROM settings')}
-    def save_settings(self,values):
+    def save_settings(self,values,*,update_cache=True):
         if 'deletedLocalChats' in values:
             with self.lock,self.connect() as db:
-                db.executemany('INSERT OR IGNORE INTO local_removals VALUES(?,?)',[(str(cid),time.time()) for cid in values['deletedLocalChats']])
-                for cid in values['deletedLocalChats']:
-                    for table,key in (('chunks','cid'),('titles','cid'),('messages','cid'),('vectors','cid'),('chunk_rows','cid'),('title_rows','cid'),('manifest_entries','cid'),('organization','cid'),('chats','id')):
-                        db.execute('DELETE FROM '+table+' WHERE '+key+'=?',(cid,))
-        if self.ui_cache is not None:
-            with self.ui_cache_lock:self.ui_cache['settings'].update(values)
+                for cid in values['deletedLocalChats']:self._exclude_local(db,str(cid))
+                values=dict(values,deletedLocalChats=[r[0] for r in db.execute('SELECT cid FROM local_removals ORDER BY cid')])
+        if self.ui_cache is not None and update_cache:
+            with self.ui_cache_lock:
+                self.ui_cache['settings'].update(values)
+                if 'deletedLocalChats' in values:
+                    self.ui_cache['removed'].update(str(cid) for cid in values['deletedLocalChats'])
+                    for cid in values['deletedLocalChats']:self.ui_cache['chats'].pop(str(cid),None)
+                    self.ui_cache['revision']+=1;self.ui_delta_floor=self.ui_cache['revision']
         with self.lock,self.connect() as db:
             for k,v in values.items():db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(k,json.dumps(v)))
         if self.profile:self.profile.update(settings=values)
@@ -663,17 +792,23 @@ class Archive:
             ids={r['id'] for r in ready};organization={r['cid']:dict(r) for r in db.execute('SELECT * FROM organization')}
             by_id={r['id']:r for r in ready}
             from native_codex import conversation_metadata
-            for r in db.execute('SELECT * FROM manifest_entries WHERE available=1'):
+            for r in db.execute("""SELECT e.* FROM manifest_entries e LEFT JOIN chats c ON c.id=e.cid
+                                    WHERE e.available=1 AND (c.id IS NULL OR (c.kind='codex' AND c.path=e.path))
+                                    ORDER BY e.cid, e.rowid DESC"""):
                 current=by_id.get(r['cid'])
                 if current and (current['path']!=r['path'] or current['kind']!='codex'):continue
                 m=json.loads(r['metadata'])
                 if r['cid'] in ids:
                     if by_id[r['cid']]['path']==r['path'] and by_id[r['cid']]['kind']=='codex':by_id[r['cid']].update(conversation_metadata(m))
                     continue
+                source=Path(r['path'])
+                try:source_stamp=stamp(source.stat()) if source.is_file() else ''
+                except OSError:source_stamp=''
+                if not source_stamp:continue
                 ids.add(r['cid'])
                 ready.append(dict(id=r['cid'],title=m.get('title') or Path(r['path']).stem,url=m.get('url') or ('' if (surface_signal(m) or ('',))[0]=='codex' else 'https://chatgpt.com/c/'+r['cid']),
                     created=epoch(m.get('create_time')),updated=epoch(m.get('update_time')),kind=(surface_signal(m) or (canonical_kind(m.get('chat_kind') or m.get('chatKind')),))[0],kind_evidence=m.get('kind_evidence') or (surface_signal(m) or ('','No saved Work/Codex product marker'))[1],
-                    project=m.get('project') if isinstance(m.get('project'),str) else '',path=r['path'],fingerprint='',count=0,folder=str(Path(r['path']).parent),
+                    project=m.get('project') if isinstance(m.get('project'),str) else '',path=r['path'],fingerprint=source_stamp,count=0,folder=str(source.parent),
                     category='',pinned=0,position=0,alias='',trashed=0,color='',sticky=0,bookmarked=0,kind_override='',loaded=False))
                 ready[-1].update({k:organization.get(r['cid'],{}).get(k,ready[-1][k]) for k in ORGANIZATION_FIELDS})
                 if ready[-1]['kind']=='codex':ready[-1].update(conversation_metadata(m))
@@ -685,47 +820,53 @@ class Archive:
         with self.connect() as db:
             expected={r[0] for r in db.execute('SELECT DISTINCT cid FROM manifest_entries')}
             ready={r[0] for r in db.execute('SELECT id FROM chats')}
-            available={r[0] for r in db.execute('SELECT DISTINCT cid FROM manifest_entries WHERE available=1')}
+            available=set()
+            for cid,path in db.execute('SELECT cid,path FROM manifest_entries WHERE available=1 AND cid NOT IN (SELECT id FROM chats)'):
+                if cid not in available and Path(path).is_file():available.add(cid)
+            native_missing={r[0] for r in db.execute("SELECT DISTINCT cid FROM manifest_entries WHERE manifest LIKE '%native-codex-index.json'")} - available - ready
             missing=expected-ready-available
-            examples=[dict(id=r['cid'],title=json.loads(r['metadata']).get('title') or r['cid']) for r in db.execute('SELECT cid,metadata FROM manifest_entries') if r['cid'] in missing][:8]
-            return dict(expected=len(expected),indexed=len(ready),available=len(ready|available),missing=len(missing),examples=examples)
+            examples=[]
+            for cid in sorted(missing)[:8]:
+                row=db.execute('SELECT metadata FROM manifest_entries WHERE cid=? LIMIT 1',(cid,)).fetchone()
+                if row:examples.append(dict(id=cid,title=json.loads(row[0]).get('title') or cid))
+            return dict(expected=len(expected),indexed=len(ready),available=len(ready|available),missing=len(missing),missingNative=len(native_missing),examples=examples)
     def register_exporter(self,manifest):
         with self.lock,self.connect() as db:db.execute('INSERT OR IGNORE INTO exporter_manifests VALUES(?)',(str(Path(manifest).resolve()),))
 
-    def register_manifest(self,entry,manifest,root):
+    def register_manifest(self,entry,manifest,root,*,source=None):
         entry=normalize_entry(entry)
         if not entry:return
-        cid=entry['id'];path='';available=False
-        if cid in self.removed_ids():return
-        for key in ('json','markdown'):
-            value=entry.get(key)
-            if isinstance(value,str) and value:
-                candidate=(manifest.parent/value).resolve()
-                if candidate.is_relative_to(root) and candidate.is_file():path=str(candidate);available=True;break
+        cid=entry['id']
+        path=manifest_source(entry,manifest.parent,root,{}) if source is None else source
+        available=bool(path)
         signal=prefer_signal(surface_signal(entry),source_surface_hint(path) if available else None)
         if signal:entry={**entry,'chat_kind':signal[0],'kind_evidence':signal[1]}
         metadata=json.dumps(entry,ensure_ascii=False)
         with self.lock,self.connect() as db:
             if db.execute('SELECT 1 FROM local_removals WHERE cid=?',(cid,)).fetchone():return
             old=db.execute('SELECT metadata,path,available FROM manifest_entries WHERE cid=? AND manifest=?',(cid,str(manifest))).fetchone()
-            if old and tuple(old)==(metadata,path,int(available)):return
-            db.execute('INSERT OR REPLACE INTO manifest_entries VALUES(?,?,?,?,?)',(cid,str(manifest),metadata,path,int(available)))
+            unchanged=bool(old and tuple(old)==(metadata,path,int(available)))
+            if unchanged and not (available and signal and signal[0]=='codex'):return
+            if not unchanged:db.execute('INSERT OR REPLACE INTO manifest_entries VALUES(?,?,?,?,?)',(cid,str(manifest),metadata,path,int(available)))
             if entry.get('deletion_verified') and entry.get('remote_deleted_at'):db.execute('INSERT OR IGNORE INTO organization(cid,trashed) VALUES(?,1)',(cid,))
-        self.revision+=1
-        if entry.get('deletion_verified') and entry.get('remote_deleted_at'):
+        if not unchanged:self.revision+=1
+        if not unchanged and entry.get('deletion_verified') and entry.get('remote_deleted_at'):
             from exporter_bridge import read_metadata
             scope=(read_metadata(manifest) or {}).get('scope')
             if isinstance(scope,dict):scope=scope.get('key')
             if scope:
                 from remote_state import record
-                stamp=entry['remote_deleted_at'];stamp=stamp/1000 if isinstance(stamp,(float,int)) and stamp>1e11 else stamp
-                record(self,manifest.parent,cid,str(scope),'deleted','verified exporter index',checked=stamp if isinstance(stamp,(float,int)) else None)
+                deleted_at=entry['remote_deleted_at']
+                if isinstance(deleted_at,(float,int)) and deleted_at>1e11:deleted_at/=1000
+                record(self,manifest.parent,cid,str(scope),'deleted','verified exporter index',checked=deleted_at if isinstance(deleted_at,(float,int)) else None)
         if available and not self.live_sources.get(cid,{}).get('loaded'):
             self.live_sources[cid]=dict(id=cid,title=entry.get('title') or Path(path).stem,url=entry.get('url') or ('' if signal and signal[0]=='codex' else 'https://chatgpt.com/c/'+cid),created=epoch(entry.get('create_time')),updated=epoch(entry.get('update_time')),kind=signal[0] if signal else 'chat',kind_evidence=signal[1] if signal else 'No saved Work/Codex product marker',project=entry.get('project') if isinstance(entry.get('project'),str) else '',path=path,fingerprint='',count=0,folder=str(Path(path).parent.relative_to(root)),loaded=False)
         if available and signal and signal[0]=='codex':
             from native_codex import conversation_metadata
             fields=conversation_metadata(entry)
-            if cid in self.live_sources and self.live_sources[cid]['path']==path:self.live_sources[cid].update(fields)
+            if cid in self.live_sources and self.live_sources[cid]['path']==path:
+                self.live_sources[cid].update(fields)
+                if not self.live_sources[cid].get('loaded'):self.live_sources[cid]['fingerprint']=stamp(Path(path).stat())
             if self.ui_cache is not None:
                 with self.ui_cache_lock:
                     current=self.ui_cache['chats'].get(cid)
@@ -745,6 +886,7 @@ class Archive:
     def organize(self,cid,values):
         values=self.organization_values(values)
         with self.lock,self.connect() as db:
+            if db.execute('SELECT 1 FROM local_removals WHERE cid=?',(cid,)).fetchone():return
             db.execute('INSERT OR IGNORE INTO organization(cid) VALUES(?)',(cid,))
             for k in ORGANIZATION_FIELDS:
                 if k in values:db.execute('UPDATE organization SET '+k+'=? WHERE cid=?',(values[k],cid))
@@ -758,6 +900,8 @@ class Archive:
         if not isinstance(changes,list) or len(changes)>5000:raise ValueError('Invalid organization batch.')
         rows=[(str(r['id']),self.organization_values(r)) for r in changes]
         with self.lock,self.connect() as db:
+            removed={r[0] for r in db.execute('SELECT cid FROM local_removals')}
+            rows=[row for row in rows if row[0] not in removed]
             for cid,values in rows:
                 db.execute('INSERT OR IGNORE INTO organization(cid) VALUES(?)',(cid,))
                 for key,value in values.items():db.execute('UPDATE organization SET '+key+'=? WHERE cid=?',(value,cid))
@@ -770,6 +914,106 @@ class Archive:
         if self.profile:self.profile.update(organization=[dict(id=cid,**values) for cid,values in rows])
     def discover_paths(self,start,root,event):
         yield from iter_documents(start,root,event,self.status,APP)
+    @contextmanager
+    def manifest_batch(self):
+        # Bound transactions to keep the writer available for foreground changes.
+        with self.lock,self.connect() as db:
+            self._scanner.batch=True
+            try:yield db
+            finally:self._scanner.batch=False
+    def scan_manifest(self,f,root,fp,metadata,resolved,event):
+        db=self._scanner.db
+        rows=cached_manifest(db,f,root,fp,resolved)
+        if rows is not None:
+            self.status['cachedManifests']+=1
+            for entry,_ in rows:
+                cid=entry['id'];metadata[cid]=merge_entry(metadata.get(cid),entry)
+            return
+        data=read_metadata(f)
+        entries=exporter_entries(data)
+        self.register_exporter(f)
+        rows=[]
+        for offset in range(0,len(entries),32):
+            self.yield_background()
+            if event.is_set():return
+            batch=entries[offset:offset+32]
+            sources=[manifest_source(e,f.parent,root,resolved) for e in batch]
+            with self.manifest_batch():
+                for entry,source in zip(batch,sources):
+                    if event.is_set():return
+                    cid=entry['id']
+                    self.register_manifest(entry,f,root,source=source)
+                    rows.append(summary(entry,source))
+                    metadata[cid]=merge_entry(metadata.get(cid),rows[-1][0])
+                    self.enrich(cid,metadata[cid])
+        if not event.is_set() and stamp(f.stat())==fp:
+            with self.lock,self.connect() as db:
+                db.execute('INSERT OR REPLACE INTO scan_manifests VALUES(?,?,?,?)',
+                           (str(f),str(root),fp,json.dumps(rows,ensure_ascii=False,separators=(',',':'))))
+    def scan_document(self,f,root,stat,fp,metadata,event):
+        db=self._scanner.db
+        cached={r['id']:r['fingerprint'] for r in db.execute('SELECT id,fingerprint FROM chats WHERE path=?',(str(f),))}
+        record=db.execute('SELECT fingerprint,status FROM scanned_files WHERE path=?',(str(f),)).fetchone()
+        md=f.suffix.lower()=='.md'
+        if md:
+            cid=infer_id(f)
+            if self.preferred_json(db,cid):
+                self.status['cached']+=1;return
+        if record and record['fingerprint']==fp:
+            if record['status']=='ignored' or self.members_current(db,f,stat,fp,cached,md):
+                self.status['cached']+=1;return
+        members={};reused=False;incomplete=False
+        for item in self.read_items(f):
+            if event.is_set():return
+            if not members and stamp(f.stat())!=fp:raise ValueError('File changed while reading. Scan again when saving finishes.')
+            cid=item['id']
+            updated=item.get('updated',0)
+            if cid in members and members[cid]>=updated:continue
+            members[cid]=updated
+            if cached.get(cid)==fp:
+                reused=True;continue
+            if cid in cached and matches(cached[cid],stat) and same_indexed_content(db,item):
+                with self.lock,self.connect() as db:
+                    db.execute('UPDATE chats SET fingerprint=? WHERE id=? AND path=? AND fingerprint=?',
+                               (fp,cid,str(f),cached[cid]))
+                reused=True;continue
+            prior=db.execute('SELECT path,source_updated,fingerprint,count FROM chats WHERE id=?',(cid,)).fetchone()
+            if md and self.preferred_json(db,cid):continue
+            if prior and not prior['source_updated'] and prior['path']!=str(f) and f.suffix.lower()=='.json':
+                saved=epoch(source_header(prior['path']).get('update_time'))
+                if saved:prior=dict(prior,source_updated=saved)
+            if not prefer_json(prior,f,stat,updated):continue
+            if prior and prior['count'] and not item['messages']:
+                incomplete=True;continue
+            if self.store(item,f,fp,root,metadata.get(cid,{})) is not False:
+                self.status['indexed']+=1
+                self.status['updated' if prior else 'added']+=1
+        if reused:self.status['cached']+=1
+        if event.is_set():return
+        if incomplete:raise ValueError('No readable messages in a new copy. Keeping the indexed conversation.')
+        if stamp(f.stat())!=fp:raise ValueError('File changed while indexing. Scan again when saving finishes.')
+        with self.lock,self.connect() as db:
+            db.execute('INSERT OR REPLACE INTO scanned_files VALUES(?,?,?)',(str(f),fp,'indexed' if members else 'ignored'))
+            db.execute('DELETE FROM scan_members WHERE path=?',(str(f),))
+            db.executemany('INSERT INTO scan_members VALUES(?,?,?)',((str(f),cid,ts) for cid,ts in members.items()))
+    def members_current(self,db,path,stat,fp,cached,md):
+        # A single conversations.json can supply some chats while newer files
+        # supply others. Validate every displaced member before skipping the file.
+        found=False
+        for cid,updated in db.execute('SELECT cid,updated FROM scan_members WHERE path=?',(str(path),)):
+            found=True
+            if cached.get(cid)==fp:continue
+            if db.execute('SELECT 1 FROM local_removals WHERE cid=?',(cid,)).fetchone():continue
+            if md and self.preferred_json(db,cid):continue
+            prior=db.execute('SELECT path,source_updated,fingerprint FROM chats WHERE id=?',(cid,)).fetchone()
+            if prefer_json(prior,path,stat,updated):return False
+        return found
+    @staticmethod
+    def preferred_json(db,cid):
+        for row in db.execute('SELECT path FROM chats WHERE id=? UNION ALL SELECT path FROM manifest_entries WHERE cid=? AND available=1',(cid,cid)):
+            p=Path(row[0])
+            if p.suffix.lower()=='.json' and p.is_file():return True
+        return False
     def read_items(self,f):
         if f.suffix.lower()=='.md':
             parsed=parse_md(f.read_text(encoding='utf-8-sig',errors='replace'),f)
@@ -786,106 +1030,66 @@ class Archive:
             x=parse_json(d,f)
             if x:yield x
     def scan(self,start,up=2,event=None):
+        direct=event is None
         if event is None:
             self.cancel_event.set();self.cancel_event=threading.Event();event=self.cancel_event
-        with self.scan_lock:
+        with self.scan_lock,self.scan_connection() as db:
             if event.is_set():return
             producer=None
             try:
                 p,root=scan_boundary(start,up)
                 self.status=dict(scanning=True,phase='Discovering and indexing',files=0,indexed=0,processed=0,cached=0,
-                                 directories=0,current_folder=str(p),current_file='',errors=[],roots=[str(root)],started=time.time())
-                self.save_settings({'scan_start':str(p),'scan_up':int(up)})
-                jobs=queue.Queue(maxsize=100000);finished=object();metadata={};seen={}
+                                 added=0,updated=0,cachedManifests=0,directories=0,current_folder=str(p),
+                                 current_file='',errors=[],roots=[str(root)],started=time.time())
+                if direct:self.save_settings({'scan_start':str(p),'scan_up':int(up)})
+                jobs=queue.Queue(maxsize=512);finished=object();metadata={};resolved={}
+                previous=dict(db.execute('SELECT path,fingerprint FROM scanned_files'))
+                removed=self.removed_ids()
+                def enqueue(value):
+                    while not event.is_set():
+                        try:jobs.put(value,timeout=.1);return
+                        except queue.Full:pass
                 def produce():
                     try:
                         for f in self.discover_paths(p,root,event):
-                            try:self.announce_source(f,root)
+                            if event.is_set():break
+                            try:
+                                if not is_manifest(f) and str(f) not in previous:
+                                    self.announce_source(f,root,removed)
                             except Exception as e:
                                 if len(self.status['errors'])<40:self.status['errors'].append(f.name+': header read: '+str(e))
-                            while not event.is_set():
-                                try:jobs.put(f,timeout=.1);break
-                                except queue.Full:pass
-                            if event.is_set():return
+                            enqueue(f)
                     except Exception as e:
                         if len(self.status['errors'])<40:self.status['errors'].append(str(e))
-                    finally:
-                        while not event.is_set():
-                            try:jobs.put(finished,timeout=.1);break
-                            except queue.Full:pass
+                    finally:enqueue(finished)
                 producer=threading.Thread(target=produce,daemon=True);producer.start()
                 while not event.is_set():
                     self.yield_background()
                     try:f=jobs.get(timeout=.1)
                     except queue.Empty:continue
                     if f is finished:break
-                    self.status['current_file']=str(f);self.status['phase']='Discovering / indexing '+f.name
+                    self.status['current_file']=str(f)
                     try:
                         stat=f.stat()
                         if stat.st_size>512*1024*1024:raise ValueError('File over 512 MiB; split the export first.')
-                        fp=str(stat.st_mtime_ns)+':'+str(stat.st_size);rank=(int(f.suffix.lower()=='.json'),stat.st_mtime_ns)
-                        ismeta=f.name.lower() in ('conversation-index.json','viewer-handoff.json') or ('portable-state' in f.name.lower() and f.suffix.lower()=='.json')
-                        with self.connect() as db:
-                            cached=list(db.execute('SELECT id,fingerprint FROM chats WHERE path=?',(str(f),)))
-                            record=db.execute('SELECT fingerprint,status FROM scanned_files WHERE path=?',(str(f),)).fetchone()
-                        # A manifest already points at the preferred JSON. Do
-                        # not parse its potentially huge duplicate Markdown.
-                        if f.suffix.lower()=='.md':
-                            cid=infer_id(f)
-                            with self.connect() as db:preferred=db.execute('SELECT path FROM chats WHERE id=? UNION ALL SELECT path FROM manifest_entries WHERE cid=? AND available=1 LIMIT 1',(cid,cid)).fetchone()
-                            if preferred and Path(preferred['path']).suffix.lower()=='.json' and Path(preferred['path']).is_file():
-                                self.status['processed']+=1;self.status['cached']+=1;continue
-                        if not ismeta and record and record['fingerprint']==fp and record['status']=='indexed' and cached and all(r['fingerprint']==fp for r in cached):
-                            for r in cached:
-                                if r['id'] not in seen or rank>=seen[r['id']]:seen[r['id']]=rank;self.enrich(r['id'],metadata.get(r['id'],{}))
-                            self.status['cached']+=1
-                        elif not ismeta and record and record['fingerprint']==fp and record['status']=='ignored':
-                            self.status['cached']+=1
-                        elif ismeta:
-                            d=read_metadata(f)
-                            self.register_exporter(f)
-                            for e in exporter_entries(d):
-                                if event.is_set():break
-                                if isinstance(e,dict) and e.get('id'):
-                                    self.yield_background();metadata[e['id']]=merge_entry(metadata.get(e['id']),e);self.register_manifest(e,f,root);self.enrich(e['id'],metadata[e['id']])
+                        fp=stamp(stat)
+                        if is_manifest(f):
+                            self.status['phase']='Checking export index'
+                            self.scan_manifest(f,root,fp,metadata,resolved,event)
                         else:
-                            items=self.read_items(f);had_items=False;cached_ids={r['id'] for r in cached if r['fingerprint']==fp};reused=False
-                            for item in items:
-                                had_items=True
-                                if event.is_set():break
-                                cid=item['id']
-                                with self.connect() as db:prior=db.execute('SELECT path,source_updated FROM chats WHERE id=?',(cid,)).fetchone()
-                                duplicate_json=prior and prior['path']!=str(f) and f.suffix.lower()=='.json' and Path(prior['path']).suffix.lower()=='.json' and Path(prior['path']).is_file()
-                                source_updated=item.get('updated',0)
-                                prior_updated=prior['source_updated'] if prior else 0
-                                if duplicate_json and not prior_updated:
-                                    prior_updated=epoch(source_header(prior['path']).get('update_time'))
-                                    if prior_updated:
-                                        with self.lock,self.connect() as db:db.execute('UPDATE chats SET source_updated=? WHERE id=?',(prior_updated,cid))
-                                if duplicate_json and source_updated and prior_updated and source_updated<prior_updated:continue
-                                newer_source=duplicate_json and source_updated>prior_updated
-                                if cid in seen and seen[cid]>=rank and not newer_source:continue
-                                if cid in cached_ids:
-                                    seen[cid]=rank;self.enrich(cid,metadata.get(cid,{}));reused=True;continue
-                                # A cached JSON remains preferred if an MD copy is discovered first.
-                                with self.connect() as db:old=db.execute('SELECT path FROM chats WHERE id=? UNION ALL SELECT path FROM manifest_entries WHERE cid=? AND available=1 LIMIT 1',(cid,cid)).fetchone()
-                                if f.suffix.lower()=='.md' and old and Path(old['path']).suffix.lower()=='.json' and Path(old['path']).is_file():
-                                    seen[cid]=(1,Path(old['path']).stat().st_mtime_ns);continue
-                                self.store(item,f,fp,root,metadata.get(cid,{}));seen[cid]=rank;self.status['indexed']+=1
-                            if reused:self.status['cached']+=1
-                            if not event.is_set():
-                                with self.lock,self.connect() as db:db.execute('INSERT OR REPLACE INTO scanned_files VALUES(?,?,?)',(str(f),fp,'indexed' if had_items else 'ignored'))
-                        self.status['processed']+=1
+                            self.status['phase']='Checking conversations'
+                            self.scan_document(f,root,stat,fp,metadata,event)
+                        if not event.is_set():self.status['processed']+=1
                     except Exception as e:
                         if len(self.status['errors'])<40:self.status['errors'].append(f.name+': '+str(e))
-                    time.sleep(.005)
-                self.status['phase']='Scan stopped · cached chats remain available' if event.is_set() else f'Ready · {len(self.catalog()):,} conversations'
+                total=db.execute('SELECT count(*) FROM chats').fetchone()[0]
+                self.status['phase']='Scan stopped · cached chats remain available' if event.is_set() else f'Ready · {total:,} indexed'
             except Exception as e:
                 self.status['errors'].append(str(e));self.status['phase']='Scan failed'
             finally:
                 if producer and producer.is_alive():
                     event.set();producer.join(timeout=1)
-                self.status['scanning']=False;self.status['current_file']=''
+                if self.cancel_event is event:self.status.update(scanning=False,current_file='',finished=time.time())
     def enrich(self,cid,meta):
         if not meta:return
         meta=normalize_entry(meta,cid) or meta
@@ -893,6 +1097,7 @@ class Archive:
         kind,evidence=signal or (None,'')
         project=meta.get('project') or '';project=project.get('title') or project.get('name') or '' if isinstance(project,dict) else project
         with self.lock,self.connect() as db:
+            before=db.total_changes
             existing=db.execute('SELECT kind,kind_evidence,updated,path FROM chats WHERE id=?',(cid,)).fetchone()
             if existing and kind:
                 kind,evidence=prefer_signal((existing['kind'],existing['kind_evidence']),signal)
@@ -901,8 +1106,9 @@ class Archive:
             for k,mk in [('created','create_time'),('updated','update_time')]:
                 if meta.get(mk) and not (k=='updated' and existing and Path(existing['path']).suffix.lower()!='.md' and epoch(meta[mk])<existing['updated']):db.execute('UPDATE chats SET '+k+'=? WHERE id=? AND '+k+' IS NOT ?',(epoch(meta[mk]),cid,epoch(meta[mk])))
             if meta.get('url'):db.execute('UPDATE chats SET url=? WHERE id=? AND url IS NOT ?',(meta['url'],cid,meta['url']))
-            if meta.get('is_starred') or meta.get('pinned') or meta.get('pinned_time'):db.execute('INSERT OR IGNORE INTO organization(cid,pinned) VALUES(?,1)',(cid,))
-            changed=db.total_changes
+            if meta.get('is_starred') or meta.get('pinned') or meta.get('pinned_time'):
+                db.execute('INSERT OR IGNORE INTO organization(cid,pinned) SELECT ?,1 WHERE NOT EXISTS (SELECT 1 FROM local_removals WHERE cid=?)',(cid,cid))
+            changed=db.total_changes-before
         if changed:self.revision+=1
         if cid in self.live_sources:
             c=self.live_sources[cid]
@@ -913,13 +1119,13 @@ class Archive:
             if meta.get('url'):c['url']=meta['url']
     def store(self,item,path,fp,root,meta):
         cid=item['id'];msgs=item['messages'];project=item.get('project')
-        if cid in self.removed_ids():return
         self.semantic_state['ready']=False
         if not isinstance(project,str):project=str(project or '')
         created=item['created'] or min((m['time'] for m in msgs if m['time']),default=path.stat().st_mtime)
         updated=item['updated'] or max((m['time'] for m in msgs if m['time']),default=created)
         with self.lock,self.connect() as db:
-            if db.execute('SELECT 1 FROM local_removals WHERE cid=?',(cid,)).fetchone():return
+            if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM local_removals WHERE cid=?',(cid,)).fetchone():return False
             if not db.execute("SELECT 1 FROM settings WHERE key='ftsRowMapV1'").fetchone():
                 db.execute('INSERT OR IGNORE INTO chunk_rows SELECT cid,rowid FROM chunks')
                 db.execute('INSERT OR REPLACE INTO title_rows SELECT cid,rowid FROM titles')
@@ -1258,8 +1464,12 @@ def scan_worker(data_dir,start,up,updates,cancel,foreground):
     a=Archive(data_dir,background_process=False,initialize=False);a.foreground=foreground;a.cancel_event=cancel
     done=threading.Event()
     def report():
-        while not done.wait(.15):
-            try:updates.put_nowait((dict(a.status),a.revision,list(a.live_sources.values()),None))
+        sent={}
+        while not done.wait(.25):
+            changes=[dict(c) for cid,c in list(a.live_sources.items()) if sent.get(cid)!=c]
+            try:
+                updates.put_nowait((dict(a.status),a.revision,changes,None))
+                sent.update((c['id'],c) for c in changes)
             except queue.Full:pass
     t=threading.Thread(target=report,daemon=True);t.start()
     try:a.scan(start,up,cancel)
@@ -1269,15 +1479,18 @@ def scan_worker(data_dir,start,up,updates,cancel,foreground):
         # Discovery headers cannot tell whether a file was already indexed.
         # Reconcile the final catalog once in the background so rescans never
         # leave cached conversations marked as unindexed.
-        final={**a.live_sources,**{c['id']:c for c in a.catalog()}}
-        try:updates.put((dict(a.status),a.revision,list(final.values()),a.coverage()),timeout=2)
-        except queue.Full:pass
+        if not cancel.is_set():
+            final=a.catalog()
+            coverage=a.coverage()
+            while not cancel.is_set():
+                try:updates.put((dict(a.status),a.revision,final,coverage),timeout=.2);break
+                except queue.Full:pass
         a.close()
 
 class Server(ThreadingHTTPServer):
     daemon_threads=True
     request_queue_size=64
-    def __init__(self,address,archive):
+    def __init__(self,address,archive,*,isolated=False):
         super().__init__(address,Handler);self.archive=archive;self.token=secrets.token_urlsafe(32)
         self.cookie_name='viewer_token_'+str(self.server_port)
         self.transfer_lock=threading.Lock();self.transfers={};self.recent_transfers=[];self.renderer_cache={}
@@ -1292,20 +1505,21 @@ class Server(ThreadingHTTPServer):
         from native_codex import NativeCodex
         self.native=NativeCodex(archive)
         from deletion_queue import DeletionQueue
-        self.deletions=DeletionQueue(archive,self.files)
+        self.deletions=DeletionQueue(archive,self.files,defer_bridge=True,isolated=isolated)
         self.deletions.browser.endpoint='http://127.0.0.1:'+str(self.server_port)
         from native_connection import NativeConnection
-        self.native_connection=NativeConnection(self.deletions.browser)
-        for root in self.deletions.roots():self.deletions.browser.configured(root)
-        self.deletions.start()
-        self.native.deletion_queue.start()
+        self.native_connection=NativeConnection(self.deletions.browser,resume=not isolated)
+        if not isolated:
+            self.deletions.start()
+            self.native.deletion_queue.start()
         self.queue_lock=threading.RLock()
         from local_choice import LocalChoiceQueue
-        self.local_choice=LocalChoiceQueue(archive)
+        self.local_choice=LocalChoiceQueue(archive,resume=not isolated)
         from release_checks import ReleaseChecks
         self.releases=ReleaseChecks(archive,VERSION)
     def deletion_status(self):
         value=self.deletions.status();catalog=dict(self.archive.ui_cache['chats']) if self.archive.ui_cache else {c['id']:c for c in self.archive.catalog()}
+        value['bridge_error']=self.deletions.bridge_error
         for row in self.native.deletion_queue.rows():
             value['jobs'].append(dict(row,cid=row['session_id'],local=True,title=row.get('title') or catalog.get(row['session_id'],{}).get('alias') or catalog.get(row['session_id'],{}).get('title') or row['session_id'],message=(row.get('error') or 'Waiting for selected session file') if row['state']=='waiting' else '',remote_state='local-removed' if row['state']=='confirmed' else ''))
         for row in self.local_choice.rows():
@@ -1612,7 +1826,10 @@ class Handler(BaseHTTPRequestHandler):
             if url.path=='/api/health':self.send(dict(ok=True,version=VERSION,pid=os.getpid(),scanning=a.status.get('scanning',False),transfers=self.server.transfer_status()));return
             if url.path=='/api/state':self.send(a.state(q.get('since'),5,q.get('priority','')));return
             if url.path=='/api/catalog':self.send(a.catalog_batch(q.get('offset',0),q.get('limit',25),q.get('priority','')));return
-            if url.path=='/api/export-inspect':self.send(inspect_folder(q['path']));return
+            if url.path=='/api/export-suggestions':
+                from folder_tools import export_suggestions
+                self.send(export_suggestions(a.settings(),APP));return
+            if url.path=='/api/export-inspect':self.send(inspect_folder(q['path'],refresh=q.get('refresh')=='1'));return
             if url.path=='/api/saved-files':self.send(dict(files=a.saved_files(q['id'])));return
             if url.path=='/api/file-preview':
                 f=a.asset(q['id'],q['path'])
@@ -1639,8 +1856,12 @@ class Handler(BaseHTTPRequestHandler):
             if url.path=='/api/search':
                 scope=None
                 if q.get('include_trash')!='1':
-                    overrides=a.settings().get('kindOverrides') or {}
-                    scope={c['id'] for c in a.catalog() if not c.get('trashed') and (q.get('type','all')=='all' or canonical_kind(c.get('kind_override') or overrides.get(c['id']) or c['kind'])==q['type']) and (q.get('category','all')=='all' or (c.get('category') or '')==q['category'])}
+                    if a.ui_cache is not None and not a.ui_cache['loading']:
+                        with a.ui_cache_lock:
+                            overrides=a.ui_cache['settings'].get('kindOverrides') or {}
+                            catalog=a._cached_catalog()[1]
+                    else:overrides=a.settings().get('kindOverrides') or {};catalog=a.catalog()
+                    scope={c['id'] for c in catalog if not c.get('trashed') and (q.get('type','all')=='all' or canonical_kind(c.get('kind_override') or overrides.get(c['id']) or c['kind'])==q['type']) and (q.get('category','all')=='all' or (c.get('category') or '')==q['category'])}
                 result=a.search(q.get('q',''),q.get('mode','smart'),q.get('id'),scope)
                 if q.get('mode')!='title':
                     with a.connect() as db:
@@ -1730,7 +1951,12 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path=='/api/files/pick':
                 from library_files import pick_downloaded_file
                 self.send({'path':pick_downloaded_file()});return
-            elif self.path=='/api/scan':a.request_scan(d['path'],d.get('up',2))
+            elif self.path=='/api/scan':
+                if d.get('automatic') is True:
+                    setting='refreshOnReturn' if d.get('returning') is True else 'autoRefresh'
+                    if not a.request_scan(d['path'],d.get('up',2),automatic=setting):
+                        self.send({'skipped':True});return
+                else:a.request_scan(d['path'],d.get('up',2))
             elif self.path=='/api/stop-scan':a.stop_scan()
             elif self.path=='/api/pick-folder':
                 if os.name=='nt':
@@ -1749,9 +1975,11 @@ class Handler(BaseHTTPRequestHandler):
                 if 'releaseCheckHours' in d:
                     from release_checks import interval
                     if type(d['releaseCheckHours']) is not int or d['releaseCheckHours'] not in (0,12,24,168):raise ValueError('Choose 12h, 24h, weekly or off')
-                a.save_settings(d);self.server.releases.reschedule()
+                a.save_settings(d)
+                if 'silentUpdates' in d or 'releaseCheckHours' in d:self.server.releases.reschedule()
             elif self.path=='/api/remote-status/check':self.send(self.server.deletions.check_remote(d.get('id')));return
             elif self.path=='/api/connection/open-folder':
+                self.server.deletions.browser.prepare_extension()
                 folder=Path(self.server.deletions.browser.setup()['folder'])
                 if os.name=='nt':os.startfile(str(folder))
                 self.send({'path':str(folder)});return
@@ -1850,13 +2078,16 @@ def _run_viewer(args):
     if settings.get('steadySidebarPolicy')!=1:
         a.save_settings({'autoRefresh':False,'steadySidebarPolicy':1});settings=a.settings()
     a.enable_ui_cache();root=args.root if args.root!=str(APP) else settings.get('scan_start',args.root);up=args.up if args.up is not None else settings.get('scan_up',2)
-    server=Server(('127.0.0.1',args.port),a);url=f'http://127.0.0.1:{server.server_port}/?token={server.token}'
-    server.backup.start_scheduler()
+    server=Server(('127.0.0.1',args.port),a,isolated=args.isolated);url=f'http://127.0.0.1:{server.server_port}/?token={server.token}'
+    if not args.isolated:server.backup.start_scheduler()
     if not args.isolated:server.releases.start()
     if not args.isolated and settings.get('nativeCodexEnabled',True):server.native.start()
     (a.data_dir/'session.json').write_text(json.dumps({'url':url,'pid':os.getpid()}))
     print('Offline Chat Viewer is running. Close this window to stop.\n'+url,flush=True)
-    if not settings.get('scanPaused') and (settings.get('scan_start') or args.root!=str(APP)):a.request_scan(root,up)
+    if not settings.get('scanPaused') and (settings.get('scan_start') or args.root!=str(APP)):
+        try:a.request_scan(root,up)
+        except (OSError,ValueError) as error:
+            a.status.update(phase='Export folder unavailable · choose a folder',errors=[str(error)],missingFolder=True)
     elif not settings.get('scan_start') and args.root==str(APP):a.status['phase']='Choose an export folder to begin'
     else:a.status['phase']='Scan paused · choose a folder or resume'
     if (APP/'models'/'semantic').is_dir():

@@ -18,6 +18,8 @@ def distance(a,b,limit):
 
 def lookup(chats,query,cid=None,cids=None,limit=240):
     q=' '.join(normalized(str(query or '')).split())
+    link=re.fullmatch(r'https?://(?:chatgpt\.com|chat\.openai\.com)/(?:g/[^/?#]+/)?c/([a-z0-9_-]+)/?(?:[?#]\S*)?',q)
+    if link:q=link[1]
     if not q:return {'results':[],'mode':'Conversation titles','more':False}
     words=re.findall(r'[^\W_]+',q,re.U);hits=[];possible=[];similar={}
     def hit(c,score,match='Title match'):
@@ -25,8 +27,12 @@ def lookup(chats,query,cid=None,cids=None,limit=240):
         return dict(cid=c['id'],seq=-1,title=title,snippet=title,score=score,match=match,updated=c.get('updated') or c.get('created') or 0)
     for c in chats:
         if c.get('trashed') or cid and c['id']!=cid or cids is not None and c['id'] not in cids:continue
+        if normalized(c['id'])==q:
+            hits.append(hit(c,-1,'Saved ChatGPT link' if link else 'Conversation ID'))
+            continue
+        if link:continue
         names=[normalized(str(c.get('alias') or c.get('title') or '')),normalized(str(c.get('title') or ''))]
-        tokens=set(re.findall(r'[^\W_]+',' '.join(names),re.U));score=0 if normalized(c['id'])==q else 99
+        tokens=set(re.findall(r'[^\W_]+',' '.join(names),re.U));score=99
         for i,name in enumerate(names):
             if name==q:score=min(score,i)
             elif name.startswith(q):score=min(score,2+i)

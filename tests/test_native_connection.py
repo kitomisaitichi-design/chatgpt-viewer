@@ -41,6 +41,15 @@ class NativeConnectionTests(unittest.TestCase):
         self.browser.reset.assert_not_called()
         self.assertFalse(json.loads((self.root/'native-connection-control.json').read_text())['reset'])
 
+    def test_broken_status_is_recoverable_and_isolation_prevents_launch(self):
+        self.native.write(self.native.enabled.name,dict(enabled=True))
+        with patch.object(NativeConnection,'_start') as launch:
+            self.native.state_file.write_text('{')
+            restored=NativeConnection(self.browser)
+            self.assertEqual(restored.status()['phase'],'error')
+            self.native.state_file.unlink()
+            NativeConnection(self.browser,resume=False)
+            launch.assert_not_called()
     def test_blocked_retry_budget_does_not_auto_restart(self):
         self.native.write(self.native.enabled.name,dict(enabled=True))
         self.native.write('native-connection-state.json',dict(phase='blocked',attempts=3))

@@ -5,17 +5,21 @@ from atomic_files import atomic_bytes
 
 
 class NativeConnection:
-    def __init__(self, browser):
+    def __init__(self, browser, *, resume=True):
         self.browser=browser;self.archive=browser.archive;self.data=self.archive.data_dir
         self.app=Path(__file__).parent;self.process=None;self.lock=threading.RLock()
         self.enabled=self.data/'native-connection-enabled.json'
         self.state_file=self.data/'native-connection-state.json'
-        if self.enabled.exists() and self.read_state().get('phase') not in ('blocked','error'):
+        if resume and self.enabled.exists() and self.read_state().get('phase') not in ('blocked','error'):
             self._start(False)
 
     def read_state(self):
-        try:return json.loads(self.state_file.read_text(encoding='utf-8'))
+        try:
+            state=json.loads(self.state_file.read_text(encoding='utf-8'))
+            if isinstance(state,dict):return state
         except FileNotFoundError:return {}
+        except (OSError,ValueError):pass
+        return dict(phase='error',error='Connection status is unavailable. Use Connect to try again.')
 
     def write(self,name,value):
         atomic_bytes(self.data/name,json.dumps(value).encode(),private=True)

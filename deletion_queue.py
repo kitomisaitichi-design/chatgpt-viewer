@@ -16,26 +16,35 @@ def digest(path):
     return h.hexdigest()
 
 class DeletionQueue:
-    def __init__(self,archive,files):
+    def __init__(self,archive,files,*,defer_bridge=False,isolated=False):
         self.archive=archive;self.files=files;self.lock=threading.RLock();self.stop_event=threading.Event();self.worker=None
+        self.defer_bridge=defer_bridge;self.isolated=isolated;self.bridge_error=''
         with archive.connect() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS deletion_jobs(id TEXT PRIMARY KEY,cid TEXT,scope TEXT,root TEXT,title TEXT,mode TEXT,state TEXT,run TEXT,created REAL,updated REAL,error TEXT,receipt TEXT,UNIQUE(scope,cid))''')
             # A process restart never silently starts a destructive run.
             db.execute("UPDATE deletion_jobs SET state='paused' WHERE state IN ('preparing','waiting','running','retrying')")
-        self.control(False)
+        if not isolated:self.control(False)
         from browser_companion import BrowserCompanion
         self.browser=BrowserCompanion(self)
         # Upgrade existing verified receipts without changing content hashes or organization.
         from remote_state import record
         for row in self.rows():
             if row['state']=='confirmed':record(archive,row['root'],row['cid'],row['scope'],json.loads(row['receipt'] or '{}').get('remote_state','deleted'),'deletion receipt',checked=row['updated'])
-        roots=self.roots()
-        with archive.connect() as db:manifests=list(db.execute('SELECT cid,manifest,metadata FROM manifest_entries'))
-        for item in manifests:
-            metadata=json.loads(item['metadata']);root=Path(item['manifest']).parent.resolve()
-            if root in roots and metadata.get('deletion_verified') and metadata.get('remote_deleted_at'):
-                stamp=metadata['remote_deleted_at'];stamp=stamp/1000 if isinstance(stamp,(float,int)) and stamp>1e11 else stamp
-                record(archive,root,item['cid'],roots[root],'deleted','verified exporter index',checked=stamp if isinstance(stamp,(float,int)) else None)
+        if not defer_bridge and not isolated:self.restore_exporter_receipts(self.roots())
+    def restore_exporter_receipts(self,roots):
+        from remote_state import record
+        if not roots:return
+        # Legacy records predate the scan-time receipt import. Avoid resolving
+        # thousands of paths and materializing all attachment metadata at once.
+        with self.archive.connect() as db:
+            for item in db.execute('SELECT cid,manifest,metadata FROM manifest_entries'):
+                if self.stop_event.is_set():return
+                metadata=json.loads(item['metadata'])
+                if not metadata.get('deletion_verified') or not metadata.get('remote_deleted_at'):continue
+                root=Path(item['manifest']).parent.resolve()
+                if root in roots:
+                    stamp=metadata['remote_deleted_at'];stamp=stamp/1000 if isinstance(stamp,(float,int)) and stamp>1e11 else stamp
+                    record(self.archive,root,item['cid'],roots[root],'deleted','verified exporter index',checked=stamp if isinstance(stamp,(float,int)) else None)
     def account_origins(self,cid):
         if not isinstance(cid,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{8,160}',cid):raise ValueError('Choose a saved ChatGPT conversation')
         roots=self.roots()
@@ -184,6 +193,15 @@ class DeletionQueue:
         if self.worker and self.worker.is_alive():return
         self.worker=threading.Thread(target=self.loop,daemon=True);self.worker.start()
     def loop(self):
+        if self.defer_bridge:
+            try:
+                roots=self.roots()
+                for root in roots:
+                    if self.stop_event.is_set():return
+                    try:self.browser.configured(root)
+                    except OSError as error:self.bridge_error=str(error)
+                self.restore_exporter_receipts(roots)
+            except (ValueError,OSError) as error:self.bridge_error=str(error)
         while not self.stop_event.is_set():
             try:self.tick()
             except Exception as error:
@@ -399,6 +417,8 @@ class DeletionQueue:
         bridges+=self.browser.statuses()
         return dict(jobs=jobs,bridges=bridges,companion_folder=str(Path(__file__).parent/'integration/browser-companion'),adapter_folder=self.archive.settings().get('exporterBridgeFolder',''))
     def close(self):
-        self.stop_event.set();self.control(False)
+        self.stop_event.set()
+        if self.isolated and not self.worker:return
+        self.control(False)
         if self.worker and self.worker is not threading.current_thread():self.worker.join(timeout=3)
         self.control(False)
