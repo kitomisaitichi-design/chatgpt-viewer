@@ -159,6 +159,25 @@ class Refresh(unittest.TestCase):
         self.assertEqual(self.a.settings()['theme'],'light')
         self.assertNotIn('ftsRowMapV1',self.a.settings())
 
+    def test_idle_polls_retain_schedule_and_follow_changes_from_another_tab(self):
+        self.a.save_settings(dict(scan_start=str(self.folder), scan_up=0, scanPaused=False,
+                                  autoRefresh=True, refreshOnReturn=True, rescanIntervalMinutes=5,
+                                  positions={'saved':7}, theme='light'))
+        self.a.enable_ui_cache()
+        self.a.cache_thread.join(5)
+        initial = self.a.state(limit=5)
+        self.assertEqual(initial['settings']['positions'], {'saved':7})
+        for interval, enabled in [(5,True),(15,False),(30,True)]:
+            self.a.save_settings(dict(autoRefresh=enabled, refreshOnReturn=enabled,
+                                      rescanIntervalMinutes=interval))
+            with patch.object(self.a, 'connect', side_effect=AssertionError('Polled SQLite')):
+                for _ in range(2):
+                    settings = self.a.state(since=initial['revision'], limit=5)['settings']
+                    self.assertIs(settings.get('autoRefresh'), enabled)
+                    self.assertIs(settings.get('refreshOnReturn'), enabled)
+                    self.assertEqual(settings.get('rescanIntervalMinutes'), interval)
+                    self.assertNotIn('positions', settings)
+
     def test_incremental_poll_is_in_memory(self):
         self.write('one.json', chat('one', 'reading'))
         self.scan()

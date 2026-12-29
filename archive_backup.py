@@ -15,6 +15,13 @@ from backup_snapshot import Snapshot,SnapshotPending,BackupSourceChanged
 
 SKIP={'.viewer-data','.git','__pycache__','node_modules','runtime','models','.semantic-env'}
 TEXT={'.md','.json','.jsonl'}
+BACKUP_SETTINGS = (
+    'categories','groupOrder','groupSort','sort','group','type','kindOverrides',
+    'theme','accent','bg','side','text','fontSize','width','showProjects','showDates',
+    'sidebarWidth','sidebarDates','catalogFilters','readChats','rememberPosition',
+    'positions','lastChat','pageSize','autoRefresh','refreshOnReturn','rescanIntervalMinutes',
+    'collapsed','closedGroups','sidebarLayout','hideSubagents',
+)
 
 def write_json(path,value):
     atomic_bytes(path,json.dumps(value,ensure_ascii=False,indent=2).encode('utf-8'))
@@ -434,7 +441,7 @@ class BackupManager:
             related={p for doc in [*c.get('markdown',[]),*c.get('json',[])] for p in links.get(doc,[]) if p in files and p not in c.get('markdown',[]) and p not in c.get('json',[])};c['attachments']=sorted(set(c.get('attachments',[]))|related)
             for path in [*c.get('markdown',[]),*c.get('json',[])]:source_map.append(dict(path=path,**{k:c.get(k) for k in ('id','title','url','created','updated','kind','project')}))
         source_map.sort(key=lambda c:(c['path'],c['id']))
-        safe_settings={k:v for k,v in settings.items() if k in ('categories','groupOrder','groupSort','sort','group','type','kindOverrides','theme','accent','bg','side','text','fontSize','width','showProjects','showDates','sidebarWidth','sidebarDates','catalogFilters','readChats','rememberPosition','positions','lastChat','pageSize','autoRefresh','rescanIntervalMinutes','collapsed','closedGroups','sidebarLayout','hideSubagents')}
+        safe_settings={k:v for k,v in settings.items() if k in BACKUP_SETTINGS}
         presentation=dict(schema='offline-chat-viewer/v1',settings=safe_settings,organization=organization)
         setting_hash=hashlib.sha256(json.dumps(['linked-bundle-v3',presentation,source_map,config['include_formats']],sort_keys=True,separators=(',',':')).encode()).hexdigest()
         fingerprint=hashlib.sha256((fingerprint+setting_hash).encode()).hexdigest()
@@ -594,8 +601,7 @@ class BackupManager:
                     if settings_included:
                         values=json.loads((root/'viewer-settings.json').read_text(encoding='utf-8'))
                         if values.get('schema')!='offline-chat-viewer/v1':raise ValueError('The archive contains an unrecognized settings backup.')
-                        allowed=('categories','groupOrder','groupSort','sort','group','type','kindOverrides','theme','accent','bg','side','text','fontSize','width','showProjects','showDates','sidebarWidth','sidebarDates','catalogFilters','readChats','rememberPosition','positions','lastChat','pageSize','autoRefresh','rescanIntervalMinutes','collapsed','closedGroups','sidebarLayout','hideSubagents')
-                        self.archive.save_settings({k:v for k,v in values.get('settings',{}).items() if k in allowed});self.archive.organize_many(values.get('organization',[]))
+                        self.archive.save_settings({k:v for k,v in values.get('settings',{}).items() if k in BACKUP_SETTINGS});self.archive.organize_many(values.get('organization',[]))
                     if self.archive.ui_cache is not None:
                         self.archive.publish_sources(self.archive.catalog(),self.archive.coverage())
                     state=self.state()

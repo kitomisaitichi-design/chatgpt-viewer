@@ -33,7 +33,13 @@
   $('welcome-import').disabled=importing||pendingActions.has('welcome-import');
   $('backup-import-zip').disabled=active||importing||pendingActions.has('backup-import-zip');
   if(previous&&data.last_import?.restored_settings&&data.last_import.at!==previous.last_import?.at){
-   safeRun(async()=>{const state=await refresh()||await api('/api/state');S.settings=state.settings;applySettings();renderSidebar();Library.schedule();})();
+   safeRun(async()=>{
+    // Incremental polls carry only scan controls. An explicit restore needs the whole profile.
+    const state=await api('/api/state');
+    S.settings=state.settings;
+    S.nextRescan=Date.now()+RescanSchedule.interval(S.settings.rescanIntervalMinutes);
+    applySettings();renderSidebar();Library.schedule();window.pollViewer?.();
+   })();
   }
   if(open&&$('backup-feedback').textContent.startsWith('Creating local ZIPs.')&&!active&&p.phase){feedback(p.error||p.message||p.phase,!!p.error);}
   draftReady(active);

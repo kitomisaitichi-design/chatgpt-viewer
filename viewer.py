@@ -16,7 +16,7 @@ APP = Path(__file__).resolve().parent
 # Embedded Windows Python ignores PYTHONPATH; activate the app-local packages explicitly.
 from setup_semantic import activate as activate_semantic
 activate_semantic()
-VERSION = '1.2.0'
+VERSION = '1.2.1'
 from preferences import FIELDS as ORGANIZATION_FIELDS
 UUID = re.compile(r'[a-zA-Z0-9_-]{8,160}')
 from discovery import SKIP,SKIP_LOWER,scan_boundary,iter_documents
@@ -667,7 +667,8 @@ class Archive:
             page=self.catalog_batch(0,limit,priority or result['settings'].get('lastChat',''))
             result['chats']=page.pop('chats');result['catalog']=page;result['revision']=page['revision']
         if limit is not None and since is not None:
-            result['settings']={k:result['settings'][k] for k in ('scan_start','scan_up','scanPaused') if k in result['settings']}
+            keys=('scan_start','scan_up','scanPaused','autoRefresh','refreshOnReturn','rescanIntervalMinutes')
+            result['settings']={k:result['settings'][k] for k in keys if k in result['settings']}
         return result
     def request_scan(self,start,up=2,*,automatic=None):
         # Reject missing destinations before disturbing a working scan.

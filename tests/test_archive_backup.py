@@ -51,12 +51,13 @@ class Backups(unittest.TestCase):
                 with job_lock(self.data/'backup.lock'):pass
     def test_markdown_backup_restores_identity_dates_and_positions(self):
         path=self.root/'notes.md';path.write_text('# Notes\n## You\nQuestion\n## Assistant\n![Picture](attachments/picture.png)',encoding='utf-8');original=next(self.a.read_items(path));original.update(id='original-markdown-id',created=100,updated=200,kind='work');s=path.stat();self.a.store(original,path,str(s.st_mtime_ns)+':'+str(s.st_size),self.root,{})
-        self.a.save_settings({'positions':{'original-markdown-id':3},'lastChat':'original-markdown-id','pageSize':50})
+        self.a.save_settings({'positions':{'original-markdown-id':3},'lastChat':'original-markdown-id','pageSize':50,'refreshOnReturn':True})
         self.manager.run(upload=False)
         other=Archive(self.base/'restored-data',background_process=False);manager=BackupManager(other,Path(__file__).parents[1])
         try:
             manager.import_zip(self.manager.folder/'Chat-Archive-Full.zip',restore_settings=True);manager.worker.join(10);self.assertEqual(manager.status()['progress']['phase'],'Import complete')
             self.assertTrue(manager.status()['last_import']['restored_settings'])
+            self.assertTrue(other.settings().get('refreshOnReturn'))
             catalog={c['id']:c for c in other.catalog()};restored=catalog['original-markdown-id'];self.assertEqual(restored['created'],100);self.assertEqual(restored['updated'],200);self.assertEqual(restored['kind'],'work');self.assertEqual(Path(restored['path']).stat().st_mtime_ns,s.st_mtime_ns)
             self.assertEqual(other.settings()['positions'],{'original-markdown-id':3});self.assertEqual(other.asset('original-markdown-id','attachments/picture.png').read_bytes(),b'image bytes')
         finally:manager.close();other.close()

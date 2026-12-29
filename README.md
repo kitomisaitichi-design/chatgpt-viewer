@@ -16,7 +16,7 @@
 
 Read, search and organize saved **ChatGPT, ChatGPT Work and Codex** conversations in a familiar local interface. Explore branches, documents, images and media; keep your place; organize your archive; and back it up without sending your chats to a hosted reader.
 
-**[New in v1.2.0](release-notes/v1.2.0.md)** · Open your recent chats, pins and bookmarks in the Library. Paste a saved ChatGPT link into search, use Back and Forward in the reader and load a refreshed copy when you’re ready. Typo-tolerant message search reuses repeated comparisons. The first scan checks older file records. Later scans reuse unchanged conversations and export indexes.
+**[New in v1.2.1](release-notes/v1.2.1.md)** · Open your recent chats, pins and bookmarks in the Library. Paste a saved ChatGPT link into search, use Back and Forward in the reader and load a refreshed copy when you’re ready. Typo-tolerant message search reuses repeated comparisons. The first scan checks older file records. Later scans reuse unchanged conversations and export indexes.
 
 The Windows download includes **Python and offline rendering assets**. Standard reading needs no installer, subscription, API key, CDN or package setup. Optional online features remain under your control.
 
